@@ -201,6 +201,8 @@ func uploadSweep(db *sql.DB, cfg Config) error {
 // tapes in sequence. On EOM the tape is marked full and the request is
 // re-queued; partial data (no filemark) is overwritten by the next write.
 func drainArchives(db *sql.DB, cfg Config, ch Changer) error {
+	sess := &tapeWriteSession{}
+	defer sess.release(ch)
 	for {
 		reqs, err := pendingArchives(db, cfg.Pool)
 		if err != nil {
@@ -209,7 +211,7 @@ func drainArchives(db *sql.DB, cfg Config, ch Changer) error {
 		if len(reqs) == 0 {
 			return nil
 		}
-		if err := archiveOne(db, cfg, ch, &reqs[0]); err != nil {
+		if err := archiveOne(db, cfg, ch, &reqs[0], sess); err != nil {
 			if errors.Is(err, errArchiveWaiting) {
 				// The pool is out of tape space: leave everything pending
 				// and end the pass — the retrieves and repack still run.
@@ -226,12 +228,18 @@ func drainArchives(db *sql.DB, cfg Config, ch Changer) error {
 	}
 }
 
-func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq) error {
+func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, sess *tapeWriteSession) error {
+	if sess == nil {
+		sess = &tapeWriteSession{}
+	}
 	// RAIT: pools with an EC policy stripe every object/part across
 	// k+m distinct tapes instead of writing one whole-file copy.
 	if ec, err := poolEC(db, cfg.Pool); err != nil {
 		return err
 	} else if ec != nil {
+		// EC has its own per-shard write/unload path; release the normal
+		// session before it touches the drive.
+		sess.release(ch)
 		return ecArchive(db, cfg, ch, req, ec)
 	}
 	for try := 0; try < 8; try++ {
@@ -244,8 +252,36 @@ func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq) error {
 			}
 			return failArchive(db, req.ID, err.Error())
 		}
-		if err := ch.Load(tape.Barcode); err != nil {
-			return failArchive(db, req.ID, fmt.Sprintf("load %s: %v", tape.Barcode, err))
+		// A session belongs to one tape. Close the data fd before the
+		// changer switches media; Load() itself is idempotent, so a
+		// same-tape next file does not need a load at all.
+		if sess.active() && sess.barcode != tape.Barcode {
+			if err := sess.close(); err != nil {
+				fer := failArchive(db, req.ID, err.Error())
+				sess.release(ch)
+				if fer != nil {
+					return fer
+				}
+				return nil
+			}
+		}
+		if !sess.active() {
+			if err := ch.Load(tape.Barcode); err != nil {
+				fer := failArchive(db, req.ID, fmt.Sprintf("load %s: %v", tape.Barcode, err))
+				sess.release(ch)
+				if fer != nil {
+					return fer
+				}
+				return nil
+			}
+			if err := sess.start(cfg.Drive, tape.Barcode); err != nil {
+				fer := failArchive(db, req.ID, err.Error())
+				sess.release(ch)
+				if fer != nil {
+					return fer
+				}
+				return nil
+			}
 		}
 		if err := setArchiveAssigned(db, req.ID, tape.ID); err != nil {
 			return err
@@ -254,12 +290,12 @@ func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq) error {
 		if err != nil {
 			return err
 		}
-		physical, werr := writeTapeFile(cfg.Drive, req.DiskPath)
+		physical, werr := sess.write(req.DiskPath)
 		if werr == ErrTapeFull {
+			sess.release(ch)
 			if err := markTapeFull(db, tape.ID); err != nil {
 				return err
 			}
-			_ = ch.Unload() // best effort
 			if err := setArchivePending(db, req.ID); err != nil {
 				return err
 			}
@@ -269,9 +305,9 @@ func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq) error {
 		if werr != nil {
 			// Report the failure before bailing: a swallowed error here
 			// leaves the request pending and the drain spins on it
-			// (issue #42). Unload stays best effort.
+			// (issue #42). Release stays best effort.
+			sess.release(ch)
 			fer := failArchive(db, req.ID, werr.Error())
-			_ = ch.Unload()
 			if fer != nil {
 				return fer
 			}
@@ -297,7 +333,7 @@ func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq) error {
 				return err
 			}
 			_ = os.Remove(req.DiskPath)
-			_ = ch.Unload()
+			sess.release(ch)
 			return nil
 		}
 		if err := insertTapeFile(db, tape.ID, req.ObjectID, int64(req.PartNumber), archiveID, physical, req.Size); err != nil {
@@ -330,9 +366,6 @@ func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq) error {
 			}
 		}
 		_ = os.Remove(req.DiskPath)
-		if err := ch.Unload(); err != nil {
-			return err
-		}
 		mp, _ := isMultipart(db, req.ObjectID)
 		if mp {
 			logf(slog.LevelInfo, "worker: %s part %d → %s (archive_id %d)", req.Key, req.PartNumber, tape.Barcode, archiveID)

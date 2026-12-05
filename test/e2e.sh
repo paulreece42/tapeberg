@@ -571,4 +571,59 @@ done
 [ -z "$FAILC" ] || fail "cli: usage documents commands with no dispatch case:$FAILC"
 echo "cli help: help flags exit 0 to stdout, usage↔dispatch in sync"
 
+say "streaming tape writes: one session per tape, stable filemarks"
+# A dedicated tape keeps the assertion deterministic. Blank it, retire the
+# others, and write two batches in separate worker passes: one session per
+# pass, no unload per file, and no extra filemark when a session closes.
+export TAPEBERG_CHANGER=robot
+slot=$(mtx -f "$CHANGER_DEV" status | grep 'VolumeTag=TB0001L5' | sed -n 's/.*Storage Element \([0-9]*\):Full.*/\1/p')
+[ -n "$slot" ] || fail "streaming: TB0001L5 not found"
+mtx -f "$CHANGER_DEV" unload >/dev/null 2>&1 || true
+mtx -f "$CHANGER_DEV" load "$slot" >/dev/null
+sleep 1
+timeout 60 mt -f "$DRIVE" rewind || fail "streaming: rewind"
+timeout 120 mt -f "$DRIVE" erase || fail "streaming: erase"
+timeout 60 mt -f "$DRIVE" rewind || fail "streaming: rewind after erase"
+mtx -f "$CHANGER_DEV" unload >/dev/null
+$PSQL -c "DELETE FROM tape_files WHERE tape_id IN (SELECT id FROM tapes WHERE barcode='TB0001L5');
+UPDATE tapes SET state='active', written_bytes=0, is_cleaning=false WHERE barcode='TB0001L5';
+UPDATE tapes SET state='retired' WHERE barcode <> 'TB0001L5';
+DELETE FROM objects WHERE key LIKE 'e2e-stream-%';" >/dev/null
+"$BIN" bucket set-pool tapeberg vtl >/dev/null
+REAL_MTX=$(command -v mtx)
+mkdir -p "$WORK/bin"
+cat > "$WORK/bin/mtx" <<'EOF'
+#!/bin/sh
+echo "$*" >> "$MTX_LOG"
+exec "$REAL_MTX" "$@"
+EOF
+chmod +x "$WORK/bin/mtx"
+export MTX_LOG="$WORK/mtx-stream.log" REAL_MTX
+: > "$MTX_LOG"
+for i in $(seq 1 6); do
+  dd if=/dev/urandom of="$WORK/stream-src-$i" bs=4096 count=1 status=none
+  "$BIN" ingest "$WORK/stream-src-$i" "e2e-stream-$i" --bucket tapeberg >/dev/null
+done
+PATH="$WORK/bin:$PATH" "$BIN" worker > "$WORK/stream-worker1.log" 2>&1 || fail "streaming: worker pass 1"
+unl1=$(grep -c ' unload$' "$MTX_LOG" || true)
+[ "$unl1" -le 1 ] || fail "streaming: same-tape batch unloaded $unl1 times"
+grep -q 'wrote 6 file(s) in one tape session' "$WORK/stream-worker1.log" \
+  || fail "streaming: six files did not share one tape session"
+phys1=$($PSQL -c "SELECT string_agg(physical_file::text, ',' ORDER BY physical_file) FROM tape_files tf JOIN tapes t ON t.id=tf.tape_id WHERE t.barcode='TB0001L5'")
+[ "$phys1" = "1,2,3,4,5,6" ] || fail "streaming: pass1 physical files = $phys1"
+for i in 7 8; do
+  dd if=/dev/urandom of="$WORK/stream-src-$i" bs=4096 count=1 status=none
+  "$BIN" ingest "$WORK/stream-src-$i" "e2e-stream-$i" --bucket tapeberg >/dev/null
+done
+PATH="$WORK/bin:$PATH" "$BIN" worker > "$WORK/stream-worker2.log" 2>&1 || fail "streaming: worker pass 2"
+phys2=$($PSQL -c "SELECT string_agg(physical_file::text, ',' ORDER BY physical_file) FROM tape_files tf JOIN tapes t ON t.id=tf.tape_id WHERE t.barcode='TB0001L5'")
+[ "$phys2" = "1,2,3,4,5,6,7,8" ] || fail "streaming: session close left a filemark gap: $phys2"
+for i in $(seq 1 8); do "$BIN" restore "e2e-stream-$i" 1 --bucket tapeberg >/dev/null; done
+"$BIN" worker > "$WORK/stream-restore.log" 2>&1 || fail "streaming: restore worker"
+for i in $(seq 1 8); do
+  "$BIN" get "e2e-stream-$i" --bucket tapeberg > "$WORK/stream-out-$i"
+  cmp "$WORK/stream-src-$i" "$WORK/stream-out-$i" || fail "streaming: e2e-stream-$i restore mismatch"
+done
+echo "streaming: 8 files written in two sessions, one unload per pass, contiguous filemarks, byte-identical restores"
+
 printf '\nE2E PASS — all basic functions verified\n'

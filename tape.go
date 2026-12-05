@@ -118,23 +118,7 @@ func writeTapeFile(dev, src string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	buf := make([]byte, tapeChunk)
-	var werr error
-write:
-	for {
-		n, rerr := io.ReadFull(in, buf)
-		if n > 0 {
-			if _, werr = out.Write(buf[:n]); werr != nil {
-				break write
-			}
-		}
-		if rerr != nil {
-			if rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
-				werr = rerr
-			}
-			break write
-		}
-	}
+	werr := copyToTape(out, in)
 	if cerr := out.Close(); werr == nil {
 		werr = cerr
 	}

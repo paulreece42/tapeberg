@@ -811,10 +811,12 @@ func restoreMultipart(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) erro
 	if err := setRetrieveState(db, req.ID, "restoring"); err != nil {
 		return err
 	}
-	// Sequential placement: parts usually sit back-to-back on one tape.
-	// readTapeFileAt tracks the drive's file position, so the whole run
-	// does ONE rewind+seek and then streams part after part — a
-	// rewind+fsf per part would re-shoe the drive for minutes.
+	// Physical placement: parts are archived eagerly as uploads finish, so
+	// logical part order may be backwards on media. multipartTapeFiles
+	// returns each tape's parts in ascending physical order; reading that
+	// way does one rewind+seek per tape and then streams forwards. The
+	// S3/CLI read layer concatenates the part files by part number.
+	logf(slog.LevelInfo, "worker: restoring %s: %d part(s), reading in physical tape order", req.Key, len(parts))
 	cur := int64(0)
 	lastBar := ""
 	restoredBytes := int64(0)

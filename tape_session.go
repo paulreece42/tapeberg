@@ -107,20 +107,15 @@ func (s *tapeWriteSession) start(dev, barcode string) error {
 	return nil
 }
 
-// write appends one file and its filemark. On success it returns the
-// 1-based physical file position. Any error aborts the session: a partial
-// file must never be cataloged, and the next session re-probes EOD.
-func (s *tapeWriteSession) write(src string) (int64, error) {
+// write appends one file and its filemark from r. On success it returns
+// the 1-based physical file position. Any error aborts the session: a
+// partial file must never be cataloged, and the next session re-probes
+// EOD.
+func (s *tapeWriteSession) write(r io.Reader) (int64, error) {
 	if s.fd == nil {
 		return 0, fmt.Errorf("tape session is not open")
 	}
-	in, err := os.Open(src)
-	if err != nil {
-		s.abort()
-		return 0, err
-	}
-	defer in.Close()
-	if err := copyToTape(s.fd, in); err != nil {
+	if err := copyToTape(s.fd, r); err != nil {
 		s.abort()
 		if errors.Is(err, syscall.ENOSPC) {
 			return 0, ErrTapeFull

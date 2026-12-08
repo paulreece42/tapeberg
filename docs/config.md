@@ -44,11 +44,43 @@ live in the catalog — see [model.md](model.md).
 | `SCHEMA` | `public` | Catalog schema used by `backup-catalog`'s `pg_dump -n`. Keep it in sync with the `search_path` the rest of the binary uses; set it to run a second catalog in one database. |
 | `DRIVE` | — **required** | Non-rewinding tape device used for every single-stream read/write. Robot mode: must be the library's **DTE 0** drive. Required by *every* command (even `s3` and `user`), so set it on endpoint-only nodes too. Use the stable `/dev/tape/by-id/scsi-<serial>-nst` name, not `/dev/nstN` (see *Stable device names* below). |
 | `DRIVES` | unset (= `DRIVE` only) | All of the library's drives, comma-separated, **in DTE order**. Used for parallel RAIT shard writes; the first entry should equal `DRIVE`. |
-| `BUFFER` | — **required** | Disk staging directory. Also holds the worker lock (`.worker.lock`): workers sharing a buffer run one at a time. |
+| `BUFFER` | — | Local staging directory for `CACHE=file` (required). For `CACHE=s3` it is only the transient workspace for EC/repack/catalog backups and defaults to `$TMPDIR/tapeberg-cache`; persistent cache bytes live in the bucket. |
 | `CHANGER` | `robot` | `robot` (autochanger via `mtx`) or `manual` (a human loads tapes when pinged, then runs `tapeberg ack`). |
 | `CHANGER_DEV` | auto-discovered | Robot mode: the changer for `mtx -f`. Unset = the first `mediumx` device `lsscsi -g` lists — fine with one library, ambiguous with two. Set it to the changer's `/dev/tape/by-id/…-changer` name. **Not** `/dev/schN`: `mtx` fails on it (`READ ELEMENT STATUS Command Failed`). |
 | `ACK_DIR` | `/run/tapeberg` | Manual mode: where the worker writes its prompt and `tapeberg ack` writes the acknowledgement. |
 | `POOL` | `default` | The tape pool this process serves. A **worker** drains only this pool's queues and writes only to this pool's tapes. The **S3 endpoint** binds *new* buckets to it. The **CLI**'s `tape add` uses it unless `--pool` is given; `ingest` archives into the target bucket's pool and, without `--bucket`, refuses if the `tapeberg` bucket's pool differs from this one. |
+
+## Cache backend
+
+`CACHE` selects where staged uploads and restored/pinned objects live.
+Every `CACHE*` key works in the conf file as well as the environment:
+`cache_s3_endpoint = http://...` is equivalent to
+`TAPEBERG_CACHE_S3_ENDPOINT=http://...` (environment wins if both are set).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `CACHE` | `file` | `file` (local directory, see `BUFFER`) or `s3` (S3-compatible object storage). |
+| `CACHE_S3_ENDPOINT` | — **required for `s3`** | `http://host:port` or `https://host:port`. A bare host:port defaults to HTTP. |
+| `CACHE_S3_BUCKET` | — **required for `s3`** | Existing bucket for cache objects. Tapeberg does not create it. |
+| `CACHE_S3_KEY`, `CACHE_S3_SECRET` | unset | Access key and secret for the bucket. |
+| `CACHE_S3_REGION` | `us-east-1` | SigV4 region; use the region your S3 service expects (for Garage, its configured region). |
+| `CACHE_S3_PREFIX` | unset | Optional key prefix, e.g. `tapeberg/cache/`. A trailing slash is added automatically. |
+| `CACHE_S3_PATH_STYLE` | `true` | Path-style bucket addressing (`endpoint/bucket/key`). Set `false` only if the service requires virtual-hosted-style addressing. |
+
+The catalog stores the resulting locator in `objects.disk_path` / `object_parts.disk_path`: an absolute path for the file backend, or `s3://bucket/key` for S3. No schema migration is needed. `CACHE=s3` still uses a local **workspace** for operations that need a real file (EC shards, repack, catalog dumps); it defaults to `$TMPDIR/tapeberg-cache`, or set `BUFFER` to relocate it. Do not point that workspace at `/var/lib/tapeberg` unless you want transient files there.
+
+Example for a local Garage/MinIO/RGW service:
+
+```ini
+cache               = s3
+cache_s3_endpoint   = http://127.0.0.1:3900
+cache_s3_bucket     = tapeberg-cache
+cache_s3_region     = garage
+cache_s3_key        = ...
+cache_s3_secret     = ...
+```
+
+`tapeberg doctor` checks the selected backend: directory writability for `file`, bucket existence for `s3`.
 
 ## Stable device names
 
@@ -91,7 +123,7 @@ mtx -f $CH unload <slot> 0   # repeat for 1, 2, …
 | `PART_MAX_BYTES` | `5368709120` (5 GiB) | Largest accepted part, rejected per UploadPart. |
 | `STALE_JOB_MINUTES` | `30` | In-flight jobs (archives `assigned`, restores `restoring`) whose `assigned_at` is older than this are reaped back to `pending` at worker startup, which then redoes them in the same pass. Recovers a worker killed mid-job without manual SQL; `0` reaps any in-flight row (single-worker rigs). |
 | `TAPE_FULL_FLOOR_PCT` | `5` | Percent of a tape's capacity that must remain FREE for pickTape to hand it new writes; below that the tape counts as "full enough" and is skipped unless nothing else fits (manual changers shouldn't be asked to swap tapes for the last dribble, and `written_bytes` drifts a few percent from real media). `0` disables the floor. |
-| `BUFFER_MAX_PCT` | `90` | Refuse uploads (S3: `507 InsufficientStorage`, answered on the request headers before the body drains) once the filesystem the staging buffer lives on is this percent full — a worker wedged on a full tape must not turn arriving uploads into a full disk. Clients back off and retry on their own until the buffer drains. `0` disables the ceiling. |
+| `BUFFER_MAX_PCT` | `90` | `CACHE=file` only: refuse uploads (S3: `507 InsufficientStorage`, answered on the request headers before the body drains) once the filesystem the staging buffer lives on is this percent full. The S3 backend has no local-disk ceiling; `BUFFER_MAX_PCT` is ignored there. `0` disables. |
 
 ## S3 endpoint
 

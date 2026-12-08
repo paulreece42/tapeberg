@@ -72,12 +72,15 @@ belongs together*; each node's config says *what this box can reach*.
 - **The S3 endpoint is not tied to one pool for writes.** It accepts
   PutObject for buckets in *any* pool; its `TAPEBERG_POOL` only
   decides where **new** buckets bind.
-- **The worker lock is per buffer directory**
-  (`$TAPEBERG_BUFFER/.worker.lock`). Two workers sharing a buffer
-  serialise; workers with separate buffers run in parallel.
-- **Staged files are referenced by absolute path** (`objects.disk_path`,
-  `object_parts.disk_path`). Any process *on the same machine* can
-  read what another staged, whatever its own `TAPEBERG_BUFFER`.
+- **The worker lock is per cache workspace**
+  (`$TAPEBERG_BUFFER/.worker.lock` for the file backend, or the
+  transient workspace for the S3 backend). Two workers sharing a
+  workspace serialise; workers with separate workspaces run in parallel.
+- **Staged files are referenced by a cache locator** (`objects.disk_path`,
+  `object_parts.disk_path`). The file backend stores an absolute path
+  that any process *on the same machine* can read; the S3 backend
+  stores `s3://bucket/key`, which any node with the bucket credentials
+  can read.
 
 ## Recipes
 
@@ -199,17 +202,20 @@ tape).
 ## Sharing one catalog between nodes (not yet safe)
 
 The logical/physical split is what makes a shared catalog possible,
-but three things still assume a single node:
+but two things still assume a single node:
 
 - **Queue claims are not atomic.** A worker reads pending requests,
   then marks them `assigned` with a plain `UPDATE`; the only mutual
   exclusion is the node-local buffer lock. Two nodes serving the same
   pool would process the same request twice.
-- **Staged and restored copies are node-local.** `disk_path` is an
-  absolute path on whichever machine staged or restored the object; a
-  second node's endpoint would try to open a path that doesn't exist
-  there.
 - **Migration state is unreliable** (see `docs/database.md`), so nodes
   can't check they agree on the schema.
+
+With `CACHE=file`, staged and restored copies are also node-local:
+`disk_path` is an absolute path on whichever machine staged or restored
+the object, so a second node's endpoint would try to open a path that
+doesn't exist there. `CACHE=s3` removes that limitation — locators are
+`s3://bucket/key` and the bucket can be shared — but it does **not**
+make multi-node workers safe until queue claims are atomic.
 
 Until those are fixed, give each pool exactly one node.

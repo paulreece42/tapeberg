@@ -95,7 +95,7 @@ func cmdBackupCatalog(cfg Config, timeoutMin int) error {
 			pool, catalogBackupBucket, catalogBackupBucket)
 	}
 
-	// 1. Dump both formats into a temp dir under the staging buffer
+	// 1. Dump both formats into a temp dir under the cache workspace
 	// (same filesystem rules as any staged upload; removed on exit).
 	//   - plain SQL: the tool-less floor (gunzip + psql, no pg_restore)
 	//   - custom (-Fc): feeds pg_restore for selective/parallel restores
@@ -105,7 +105,7 @@ func cmdBackupCatalog(cfg Config, timeoutMin int) error {
 	// writer emits 256 KiB tape blocks and st rejects tar's default 10 KiB
 	// reads with ENOMEM; the doc keeps a dd fallback for byte-exact sha
 	// proof.
-	tmpDir, err := os.MkdirTemp(cfg.BufferDir, "catalog-dump-*")
+	tmpDir, err := os.MkdirTemp(cfg.cache().Workspace(), "catalog-dump-*")
 	if err != nil {
 		return err
 	}
@@ -378,7 +378,7 @@ behind a single tape filemark).
        tapeberg doctor
    The rebuilt catalog carries every tape placement (tape_files), so
    tapeberg restore and the S3 interface work as before. The only data
-   NOT covered: objects still staged in the disk buffer — archived
+   NOT covered: objects still staged in the cache — archived
    objects (GLACIER) are all in the dump.
 
 ## Notes

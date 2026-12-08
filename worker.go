@@ -6,6 +6,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -37,6 +38,19 @@ type Config struct {
 	// sync with the search_path the rest of the binary uses.
 	Schema string
 	Auth   string // auth backend: builtin (default), ldap/ad later
+	// CacheKind selects the staging/restore backend: file (default) or s3.
+	CacheKind string
+	// S3-compatible cache backend settings (used when CacheKind=s3).
+	CacheS3Endpoint  string
+	CacheS3Bucket    string
+	CacheS3Prefix    string
+	CacheS3Region    string
+	CacheS3Key       string
+	CacheS3Secret    string
+	CacheS3PathStyle bool
+	// CacheStore is the constructed backend. Config values built
+	// directly may leave it nil; cache() then falls back to file.
+	CacheStore Cache
 	// Billing enables hourly per-user/per-bucket usage rollups for
 	// external billing. It defaults to true; false skips all usage
 	// writes in the S3 endpoint and worker (existing rollups stay
@@ -105,8 +119,8 @@ func RunWorker(cfg Config) error {
 	// ops on one drive and race archive claims. Lock inside the binary
 	// so cron AND manual runs serialize (the cron line no longer needs
 	// its own flock — it would deadlock against this one).
-	if err := os.MkdirAll(cfg.BufferDir, 0o755); err == nil {
-		if lf, err := os.OpenFile(filepath.Join(cfg.BufferDir, ".worker.lock"),
+	if err := os.MkdirAll(cfg.cache().Workspace(), 0o755); err == nil {
+		if lf, err := os.OpenFile(filepath.Join(cfg.cache().Workspace(), ".worker.lock"),
 			os.O_CREATE|os.O_RDWR, 0o644); err == nil {
 			defer lf.Close()
 			if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
@@ -167,7 +181,7 @@ func RunWorker(cfg Config) error {
 	if err := uploadSweep(db, cfg); err != nil {
 		return err
 	}
-	return expirySweep(db, cfg.Pool)
+	return expirySweep(db, cfg, cfg.Pool)
 }
 
 // uploadSweep tombstones multipart uploads that were started but
@@ -190,7 +204,7 @@ func uploadSweep(db *sql.DB, cfg Config) error {
 			return err
 		}
 		for _, p := range paths {
-			_ = os.Remove(p)
+			_ = cfg.cache().Delete(context.Background(), p)
 		}
 		logf(slog.LevelWarn, "worker: abandoned multipart upload %q expired after %d day(s) — tombstoned", key, cfg.UploadTTLDays)
 	}
@@ -290,7 +304,15 @@ func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, sess *tapeW
 		if err != nil {
 			return err
 		}
-		physical, werr := sess.write(req.DiskPath)
+		var physical int64
+		var werr error
+		src, cerr := cfg.cache().Get(context.Background(), req.DiskPath)
+		if cerr != nil {
+			werr = cerr
+		} else {
+			physical, werr = sess.write(src)
+			_ = src.Close()
+		}
 		if werr == ErrTapeFull {
 			sess.release(ch)
 			if err := markTapeFull(db, tape.ID); err != nil {
@@ -332,7 +354,7 @@ func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, sess *tapeW
 			if err := markArchiveWritten(db, req.ID, false); err != nil && !errors.Is(err, ErrNotFound) {
 				return err
 			}
-			_ = os.Remove(req.DiskPath)
+			_ = cfg.cache().Delete(context.Background(), req.DiskPath)
 			sess.release(ch)
 			return nil
 		}
@@ -345,7 +367,7 @@ func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, sess *tapeW
 		if err := markArchiveWritten(db, req.ID, cfg.Billing); err != nil {
 			return err
 		}
-		// The part left the disk buffer — its catalog path must go
+		// The part left the cache — its catalog path must go
 		// with it, or the read layer would try the deleted file.
 		// Only when it still points at OUR bytes: a part re-uploaded
 		// mid-write replaced the row's path with its own temp file
@@ -365,7 +387,7 @@ func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, sess *tapeW
 				return err
 			}
 		}
-		_ = os.Remove(req.DiskPath)
+		_ = cfg.cache().Delete(context.Background(), req.DiskPath)
 		mp, _ := isMultipart(db, req.ObjectID)
 		if mp {
 			logf(slog.LevelInfo, "worker: %s part %d → %s (archive_id %d)", req.Key, req.PartNumber, tape.Barcode, archiveID)
@@ -422,6 +444,67 @@ func drainRestores(db *sql.DB, cfg Config, ch Changer) error {
 	}
 }
 
+func cachePutFile(ctx context.Context, cfg Config, hint, path string) (CacheObject, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return CacheObject{}, err
+	}
+	defer f.Close()
+	return cfg.cache().Put(ctx, hint, f)
+}
+
+// publishLocalCacheFile moves a file produced by an EC/restore operation
+// into the configured cache. The file backend returns it in place (it is
+// already in the cache directory); S3 uploads it and removes the scratch
+// copy.
+func publishLocalCacheFile(ctx context.Context, cfg Config, hint, path string) (string, error) {
+	if cfg.cache().Kind() == "file" {
+		return path, nil
+	}
+	st, err := cachePutFile(ctx, cfg, hint, path)
+	if err != nil {
+		return "", err
+	}
+	_ = os.Remove(path)
+	return st.Locator, nil
+}
+
+// restoreTapeToCache writes one physical tape file into the cache and
+// returns its locator plus the sha256 read from tape. S3 uses a transient
+// scratch file because tape reads need a local destination; the file
+// backend writes straight into the cache directory.
+func restoreTapeToCache(ctx context.Context, cfg Config, hint, name, dev string, physical int64) (locator, sha string, err error) {
+	if cfg.cache().Kind() == "file" {
+		dst := filepath.Join(cfg.cache().Workspace(), name)
+		sha, err := readTapeFile(dev, physical, dst)
+		if err != nil {
+			_ = os.Remove(dst)
+			return "", "", err
+		}
+		return dst, sha, nil
+	}
+	if err := os.MkdirAll(cfg.cache().Workspace(), 0o755); err != nil {
+		return "", "", err
+	}
+	tmp, err := os.CreateTemp(cfg.cache().Workspace(), name+"-*")
+	if err != nil {
+		return "", "", err
+	}
+	tmpPath := tmp.Name()
+	tmp.Close()
+	sha, err = readTapeFile(dev, physical, tmpPath)
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		return "", "", err
+	}
+	st, perr := cachePutFile(ctx, cfg, hint, tmpPath)
+	_ = os.Remove(tmpPath)
+	if perr != nil {
+		return "", "", perr
+	}
+	return st.Locator, st.SHA256, nil
+}
+
 func restoreOne(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) error {
 	if mp, err := isMultipart(db, req.ObjectID); err != nil {
 		return err
@@ -457,12 +540,9 @@ func restoreOne(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) error {
 	if err := setRetrieveState(db, req.ID, "restoring"); err != nil {
 		return err
 	}
-	dst := restorePath(cfg, req.ObjectID)
-	// Seek by the recorded PHYSICAL position — archive_id counts only
-	// our files, the tape may hold more.
-	sha, rerr := readTapeFile(cfg.Drive, tf.PhysicalFile, dst)
+	dst, sha, rerr := restoreTapeToCache(context.Background(), cfg, "restore-", fmt.Sprintf("restore-%d", req.ObjectID), cfg.Drive, tf.PhysicalFile)
 	if rerr != nil {
-		_ = os.Remove(dst)
+		_ = cfg.cache().Delete(context.Background(), dst)
 		fer := failRetrieve(db, req.ID, rerr.Error(), cfg.Billing)
 		_ = ch.Unload()
 		if fer != nil {
@@ -471,7 +551,7 @@ func restoreOne(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) error {
 		return nil
 	}
 	if req.SHA256 != "" && sha != req.SHA256 {
-		_ = os.Remove(dst)
+		_ = cfg.cache().Delete(context.Background(), dst)
 		fer := failRetrieve(db, req.ID, fmt.Sprintf("checksum mismatch: tape %s gave %s, expected %s", tf.Barcode, sha, req.SHA256), cfg.Billing)
 		_ = ch.Unload()
 		if fer != nil {
@@ -479,8 +559,13 @@ func restoreOne(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) error {
 		}
 		return nil
 	}
+	var old string
+	_ = db.QueryRow(`SELECT COALESCE(disk_path,'') FROM objects WHERE id=$1`, req.ObjectID).Scan(&old)
 	if err := objectToStandard(db, req.ObjectID, dst); err != nil {
 		return err
+	}
+	if old != "" && old != dst {
+		_ = cfg.cache().Delete(context.Background(), old)
 	}
 	if err := restoreComplete(db, req.ID, time.Now().AddDate(0, 0, req.PinDays), req.ObjectSize, cfg.Billing); err != nil {
 		return err
@@ -513,8 +598,20 @@ func restoreOneEC(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq, ec *ECCo
 		}
 		return nil
 	}
-	if err := objectToStandard(db, req.ObjectID, dst); err != nil {
+	locator, err := publishLocalCacheFile(context.Background(), cfg, "restore-", dst)
+	if err != nil {
+		if ferr := failRetrieve(db, req.ID, "RAIT restore: "+err.Error(), cfg.Billing); ferr != nil {
+			return ferr
+		}
+		return nil
+	}
+	var old string
+	_ = db.QueryRow(`SELECT COALESCE(disk_path,'') FROM objects WHERE id=$1`, req.ObjectID).Scan(&old)
+	if err := objectToStandard(db, req.ObjectID, locator); err != nil {
 		return err
+	}
+	if old != "" && old != locator {
+		_ = cfg.cache().Delete(context.Background(), old)
 	}
 	if err := restoreComplete(db, req.ID, time.Now().AddDate(0, 0, req.PinDays), req.ObjectSize, cfg.Billing); err != nil {
 		return err
@@ -558,9 +655,9 @@ func restoreMultipart(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) erro
 	restoredBytes := int64(0)
 	for i := range parts {
 		p := &parts[i]
-		// A part may already be on disk (still buffered or pinned).
+		// A part may already be in the cache (still buffered or pinned).
 		if p.DiskPath != "" {
-			if _, err := os.Stat(p.DiskPath); err == nil {
+			if info, err := cfg.cache().Stat(context.Background(), p.DiskPath); err == nil && info.Exists {
 				continue
 			}
 		}
@@ -574,7 +671,7 @@ func restoreMultipart(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) erro
 			lastBar = p.Barcode
 			cur = 0
 		}
-		dst := filepath.Join(cfg.BufferDir, fmt.Sprintf("part-%d-%05d", req.ObjectID, p.Number))
+		dst := filepath.Join(cfg.cache().Workspace(), fmt.Sprintf("part-%d-%05d", req.ObjectID, p.Number))
 		sha, newCur, rerr := readTapeFileAt(cfg.Drive, p.PhysicalFile, cur, dst)
 		if rerr != nil {
 			_ = os.Remove(dst)
@@ -595,9 +692,22 @@ func restoreMultipart(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) erro
 			}
 			return nil
 		}
+		locator, err := publishLocalCacheFile(context.Background(), cfg, fmt.Sprintf("part-%d-%05d-", req.ObjectID, p.Number), dst)
+		if err != nil {
+			_ = os.Remove(dst)
+			fer := failRetrieve(db, req.ID, fmt.Sprintf("part %d: %v", p.Number, err), cfg.Billing)
+			_ = ch.Unload()
+			if fer != nil {
+				return fer
+			}
+			return nil
+		}
 		restoredBytes += p.Size
-		if err := setPartDiskPath(db, req.ObjectID, p.Number, dst); err != nil {
+		if err := setPartDiskPath(db, req.ObjectID, p.Number, locator); err != nil {
 			return err
+		}
+		if p.DiskPath != "" && p.DiskPath != locator {
+			_ = cfg.cache().Delete(context.Background(), p.DiskPath)
 		}
 	}
 	if err := objectToStandardMultipart(db, req.ObjectID); err != nil {
@@ -618,14 +728,14 @@ func restoreMultipart(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) erro
 }
 
 // expirySweep unpins restores whose Glacier-style pin has lapsed.
-func expirySweep(db *sql.DB, pool string) error {
+func expirySweep(db *sql.DB, cfg Config, pool string) error {
 	rows, err := expiredRestores(db, pool)
 	if err != nil {
 		return err
 	}
 	for _, e := range rows {
 		if e.DiskPath != "" {
-			if err := os.Remove(e.DiskPath); err != nil && !os.IsNotExist(err) {
+			if err := cfg.cache().Delete(context.Background(), e.DiskPath); err != nil {
 				return err
 			}
 		}
@@ -635,7 +745,7 @@ func expirySweep(db *sql.DB, pool string) error {
 			return err
 		}
 		for _, p := range paths {
-			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			if err := cfg.cache().Delete(context.Background(), p); err != nil {
 				return err
 			}
 		}
@@ -689,7 +799,7 @@ func repackPass(db *sql.DB, cfg Config, ch Changer) error {
 		}
 		aborted := false
 		for i, f := range files {
-			tmp := filepath.Join(cfg.BufferDir, fmt.Sprintf("repack-%d", f.TapeFileID))
+			tmp := filepath.Join(cfg.cache().Workspace(), fmt.Sprintf("repack-%d", f.TapeFileID))
 			// repackOneFile loads the TARGET tape to write the copy, so the
 			// drive no longer holds the source. Reload it before every read
 			// after the first, or file 2+ is read from the target tape at the
@@ -798,7 +908,12 @@ func ecDrives(cfg Config) []string {
 // the shard on a fresh one. Catalog rows land per shard as it
 // completes, so pickShardTarget's sibling exclusion stays honest.
 func ecArchive(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, ec *ECConfig) error {
-	shards, err := ecEncodeFile(req.DiskPath, ec.K, ec.M, cfg.BufferDir,
+	srcPath, cleanup, err := cfg.cache().LocalPath(context.Background(), req.DiskPath)
+	if err != nil {
+		return failArchive(db, req.ID, "ec source: "+err.Error())
+	}
+	defer cleanup()
+	shards, err := ecEncodeFile(srcPath, ec.K, ec.M, cfg.cache().Workspace(),
 		fmt.Sprintf("ec-%d-%d", req.ObjectID, req.PartNumber))
 	if err != nil {
 		return failArchive(db, req.ID, "ec encode: "+err.Error())
@@ -965,7 +1080,7 @@ func ecArchive(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, ec *ECConfig
 			return err
 		}
 	}
-	_ = os.Remove(req.DiskPath)
+	_ = cfg.cache().Delete(context.Background(), req.DiskPath)
 	tapes := make([]string, 0, len(shards))
 	for i, t := range targets {
 		if i == 0 || t.Barcode != targets[i-1].Barcode {
@@ -1023,7 +1138,7 @@ func ecRestorePart(db *sql.DB, cfg Config, ch Changer, objectID, partNumber int6
 		paths[i] = ""
 	}
 	for _, p := range plan {
-		tmp := fmt.Sprintf("%s/ecshard-%d-%d-%d", cfg.BufferDir, objectID, partNumber, p.ShardNumber)
+		tmp := fmt.Sprintf("%s/ecshard-%d-%d-%d", cfg.cache().Workspace(), objectID, partNumber, p.ShardNumber)
 		if err := ch.Load(p.Barcode); err != nil {
 			return err
 		}
@@ -1091,13 +1206,13 @@ func restoreMultipartEC(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq, ec
 	}
 	restoredBytes := int64(0)
 	for _, p := range parts {
-		// A part may already be on disk (still buffered or pinned).
+		// A part may already be in the cache (still buffered or pinned).
 		if p.DiskPath != "" {
-			if _, err := os.Stat(p.DiskPath); err == nil {
+			if info, err := cfg.cache().Stat(context.Background(), p.DiskPath); err == nil && info.Exists {
 				continue
 			}
 		}
-		dst := filepath.Join(cfg.BufferDir, fmt.Sprintf("part-%d-%05d", req.ObjectID, p.Number))
+		dst := filepath.Join(cfg.cache().Workspace(), fmt.Sprintf("part-%d-%05d", req.ObjectID, p.Number))
 		if err := ecRestorePart(db, cfg, ch, req.ObjectID, int64(p.Number), ec, p.Size, p.SHA256, dst); err != nil {
 			_ = os.Remove(dst)
 			if ferr := failRetrieve(db, req.ID, fmt.Sprintf("part %d: %v", p.Number, err), cfg.Billing); ferr != nil {
@@ -1105,9 +1220,20 @@ func restoreMultipartEC(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq, ec
 			}
 			return nil
 		}
+		locator, err := publishLocalCacheFile(context.Background(), cfg, fmt.Sprintf("part-%d-%05d-", req.ObjectID, p.Number), dst)
+		if err != nil {
+			_ = os.Remove(dst)
+			if ferr := failRetrieve(db, req.ID, fmt.Sprintf("part %d: %v", p.Number, err), cfg.Billing); ferr != nil {
+				return ferr
+			}
+			return nil
+		}
 		restoredBytes += p.Size
-		if err := setPartDiskPath(db, req.ObjectID, p.Number, dst); err != nil {
+		if err := setPartDiskPath(db, req.ObjectID, p.Number, locator); err != nil {
 			return err
+		}
+		if p.DiskPath != "" && p.DiskPath != locator {
+			_ = cfg.cache().Delete(context.Background(), p.DiskPath)
 		}
 	}
 	if err := objectToStandardMultipart(db, req.ObjectID); err != nil {
@@ -1124,5 +1250,5 @@ func restoreMultipartEC(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq, ec
 // restorePath is where a restored copy lands: named by object id, never
 // by key (keys are client input — see checkObjectKey).
 func restorePath(cfg Config, objectID int64) string {
-	return filepath.Join(cfg.BufferDir, fmt.Sprintf("restore-%d", objectID))
+	return filepath.Join(cfg.cache().Workspace(), fmt.Sprintf("restore-%d", objectID))
 }

@@ -247,7 +247,7 @@ func ingestStreamWithMetadata(db *sql.DB, cfg Config, bucket, key string, r io.R
 	}
 	obj, err := recordStagedObject(db, bucket, key, pool, owner, ownerUID, meta, st)
 	if err != nil {
-		_ = cfg.cache().Delete(context.Background(), st.locator)
+		_ = deleteCacheLogged(context.Background(), cfg.cache(), st.locator, "ingest catalog rollback")
 		return nil, err
 	}
 	return obj, nil
@@ -893,7 +893,7 @@ func cmdRm(cfg Config, bucket, key string) error {
 	}
 	for _, f := range files {
 		if f != "" {
-			_ = cfg.cache().Delete(context.Background(), f)
+			_ = deleteCacheLogged(context.Background(), cfg.cache(), f, "rm "+key)
 		}
 	}
 	fmt.Printf("%s: deleted (tombstoned; tape bytes reclaimed at repack)\n", key)

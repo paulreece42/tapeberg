@@ -89,6 +89,14 @@ type Config struct {
 	// tombstones it (S3 lifecycle "AbortIncompleteMultipartUpload").
 	// Default 7. 0 disables the sweep.
 	UploadTTLDays int
+	// TapeFlushFiles/TapeFlushBytes are the CTA-style batching limits for
+	// normal tape archives: write immediate filemarks, then issue one
+	// synchronous MTWEOF 0 barrier after this many files or bytes (whichever
+	// comes first), and only then finalize catalog/cache state. Defaults
+	// match CTA (200 files / 32 GB). A value of 1 restores per-file sync
+	// flushing; the worker always flushes at end of queue and tape changes.
+	TapeFlushFiles int
+	TapeFlushBytes int64
 	// Part size policy (multipart). Min applies to every part except
 	// the final one, enforced S3-style at CompleteMultipartUpload; max
 	// is enforced per UploadPart. On tape rigs raise the minimum —
@@ -217,20 +225,25 @@ func uploadSweep(db *sql.DB, cfg Config) error {
 func drainArchives(db *sql.DB, cfg Config, ch Changer) error {
 	sess := &tapeWriteSession{}
 	defer sess.release(ch)
+	batch := newArchiveBatch(db, cfg, sess)
+	defer batch.abort()
 	for {
 		reqs, err := pendingArchives(db, cfg.Pool)
 		if err != nil {
 			return err
 		}
 		if len(reqs) == 0 {
-			return nil
+			return batch.flush()
 		}
-		if err := archiveOne(db, cfg, ch, &reqs[0], sess); err != nil {
+		if err := archiveOne(db, cfg, ch, &reqs[0], sess, batch); err != nil {
 			if errors.Is(err, errArchiveWaiting) {
 				// The pool is out of tape space: leave everything pending
 				// and end the pass — the retrieves and repack still run.
 				// Failing here would permanently strand the batch and its
 				// callers would report success (issue #40).
+				if ferr := batch.flush(); ferr != nil {
+					return ferr
+				}
 				logf(slog.LevelWarn, "worker: pool %s: no tape fits — %d archive request(s) wait for media", cfg.Pool, len(reqs))
 				if n := NewNotifierFromEnv(); n.Enabled() {
 					_ = n.Notify(fmt.Sprintf("📼 tapeberg: pool %s has no tape that fits — %d archive request(s) waiting for media", cfg.Pool, len(reqs)))
@@ -239,20 +252,33 @@ func drainArchives(db *sql.DB, cfg Config, ch Changer) error {
 			}
 			return err
 		}
+		if batch.due(cfg) {
+			if err := batch.flush(); err != nil {
+				return err
+			}
+		}
 	}
 }
 
-func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, sess *tapeWriteSession) error {
+func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, sess *tapeWriteSession, batch *archiveBatch) error {
 	if sess == nil {
 		sess = &tapeWriteSession{}
+	}
+	ownBatch := false
+	if batch == nil {
+		batch = newArchiveBatch(db, cfg, sess)
+		ownBatch = true
 	}
 	// RAIT: pools with an EC policy stripe every object/part across
 	// k+m distinct tapes instead of writing one whole-file copy.
 	if ec, err := poolEC(db, cfg.Pool); err != nil {
 		return err
 	} else if ec != nil {
-		// EC has its own per-shard write/unload path; release the normal
-		// session before it touches the drive.
+		// EC has its own per-shard write/unload path; flush and release
+		// the normal session before it touches the drive.
+		if err := batch.flush(); err != nil {
+			return err
+		}
 		sess.release(ch)
 		return ecArchive(db, cfg, ch, req, ec)
 	}
@@ -266,10 +292,15 @@ func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, sess *tapeW
 			}
 			return failArchive(db, req.ID, err.Error())
 		}
-		// A session belongs to one tape. Close the data fd before the
-		// changer switches media; Load() itself is idempotent, so a
-		// same-tape next file does not need a load at all.
+		// A session belongs to one tape. Flush and close the data fd
+		// before the changer switches media; Load() itself is
+		// idempotent, so a same-tape next file does not need a load.
 		if sess.active() && sess.barcode != tape.Barcode {
+			if err := batch.flush(); err != nil {
+				batch.abort()
+				sess.release(ch)
+				return err
+			}
 			if err := sess.close(); err != nil {
 				fer := failArchive(db, req.ID, err.Error())
 				sess.release(ch)
@@ -300,10 +331,6 @@ func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, sess *tapeW
 		if err := setArchiveAssigned(db, req.ID, tape.ID); err != nil {
 			return err
 		}
-		archiveID, err := nextArchiveID(db, tape.ID)
-		if err != nil {
-			return err
-		}
 		var physical int64
 		var werr error
 		src, cerr := cfg.cache().Get(context.Background(), req.DiskPath)
@@ -314,6 +341,13 @@ func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, sess *tapeW
 			_ = src.Close()
 		}
 		if werr == ErrTapeFull {
+			// Salvage files already written to this tape before the
+			// failed one; their catalog entries are still uncommitted.
+			if ferr := batch.flush(); ferr != nil {
+				batch.abort()
+				sess.release(ch)
+				return ferr
+			}
 			sess.release(ch)
 			if err := markTapeFull(db, tape.ID); err != nil {
 				return err
@@ -325,9 +359,13 @@ func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, sess *tapeW
 			continue
 		}
 		if werr != nil {
-			// Report the failure before bailing: a swallowed error here
-			// leaves the request pending and the drain spins on it
-			// (issue #42). Release stays best effort.
+			// Flush prior writes before abandoning the session; if the
+			// barrier fails, abort them back to the pending queue.
+			if ferr := batch.flush(); ferr != nil {
+				batch.abort()
+				sess.release(ch)
+				return ferr
+			}
 			sess.release(ch)
 			fer := failArchive(db, req.ID, werr.Error())
 			if fer != nil {
@@ -335,68 +373,128 @@ func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, sess *tapeW
 			}
 			return nil // request terminal; drain continues with the next
 		}
-		// Issue #38: the part may have been RE-UPLOADED while we
-		// streamed it. Its replacement ran insertPartTx, which deleted
-		// this request and re-queued the new bytes — cataloging our
-		// tape copy would claim placement for bytes the catalog no
-		// longer vouches for (and its part row's checksums). Abandon:
-		// our tape copy is dead space until repack reclaims it.
-		var live int
-		if err := db.QueryRow(`SELECT count(*) FROM archive_requests
-			WHERE id=$1 AND state='assigned' AND tape_id=$2`, req.ID, tape.ID).Scan(&live); err != nil {
-			return err
-		}
-		var curPath string
-		_ = db.QueryRow(`SELECT COALESCE(disk_path,'') FROM object_parts
-			WHERE object_id=$1 AND part_number=$2`, req.ObjectID, req.PartNumber).Scan(&curPath)
-		if live == 0 || (curPath != "" && curPath != req.DiskPath) {
-			logf(slog.LevelWarn, "worker: %s part %d superseded mid-write (re-uploaded) — its tape copy becomes dead space", req.Key, req.PartNumber)
-			if err := markArchiveWritten(db, req.ID, false); err != nil && !errors.Is(err, ErrNotFound) {
-				return err
-			}
-			_ = cfg.cache().Delete(context.Background(), req.DiskPath)
-			sess.release(ch)
-			return nil
-		}
-		if err := insertTapeFile(db, tape.ID, req.ObjectID, int64(req.PartNumber), archiveID, physical, req.Size); err != nil {
-			return err
-		}
-		if err := addTapeWritten(db, tape.ID, req.Size); err != nil {
-			return err
-		}
-		if err := markArchiveWritten(db, req.ID, cfg.Billing); err != nil {
-			return err
-		}
-		// The part left the cache — its catalog path must go
-		// with it, or the read layer would try the deleted file.
-		// Only when it still points at OUR bytes: a part re-uploaded
-		// mid-write replaced the row's path with its own temp file
-		// (issue #38); clearing blindly would erase the NEW upload's
-		// live path and lose its bytes to the janitor.
-		if curPath == "" || curPath == req.DiskPath {
-			if err := setPartDiskPath(db, req.ObjectID, req.PartNumber, ""); err != nil {
-				return err
-			}
-		}
-		// GLACIER only once every part of the object is on tape —
-		// a multipart upload may still be streaming parts.
-		if pend, err := objectPendingParts(db, req.ObjectID); err != nil {
-			return err
-		} else if pend == 0 {
-			if err := objectToGlacier(db, req.ObjectID); err != nil {
-				return err
-			}
-		}
-		_ = cfg.cache().Delete(context.Background(), req.DiskPath)
-		mp, _ := isMultipart(db, req.ObjectID)
-		if mp {
-			logf(slog.LevelInfo, "worker: %s part %d → %s (archive_id %d)", req.Key, req.PartNumber, tape.Barcode, archiveID)
-		} else {
-			logf(slog.LevelInfo, "worker: %s → %s (archive_id %d)", req.Key, tape.Barcode, archiveID)
+		batch.add(pendingArchive{req: *req, tape: tape, physical: physical})
+		if ownBatch {
+			return batch.flush()
 		}
 		return nil
 	}
 	return failArchive(db, req.ID, "ran out of tapes that could fit the object"+partSuffix(req.PartNumber))
+}
+
+func newArchiveBatch(db *sql.DB, cfg Config, sess *tapeWriteSession) *archiveBatch {
+	b := &archiveBatch{}
+	b.flushFn = func() error {
+		if sess == nil || !sess.active() {
+			return fmt.Errorf("cannot flush archive batch: tape session is not open")
+		}
+		dirty := sess.dirty
+		if err := sess.flush(); err != nil {
+			return err
+		}
+		if dirty {
+			logf(slog.LevelInfo, "worker: %s: flushed %d file(s) (%d bytes)", sess.barcode, len(b.pending), b.bytes)
+		}
+		return nil
+	}
+	b.finalizeFn = func(p pendingArchive) error {
+		return finalizeArchive(db, cfg, p)
+	}
+	b.abortFn = func(p pendingArchive) error {
+		return setArchivePending(db, p.req.ID)
+	}
+	return b
+}
+
+// finalizeArchive performs the catalog/cache half of an archive write.
+// It runs only after the batch's MTWEOF 0 barrier, so a crash before the
+// barrier leaves the cache file and pending request intact and the tape
+// placement unrecorded.
+func finalizeArchive(db *sql.DB, cfg Config, p pendingArchive) error {
+	req := p.req
+	var archiveID int64
+	superseded := false
+	// All catalog writes for this placement commit atomically, so a
+	// mid-finalize error cannot leave a tape_files row without the
+	// matching request/cache transitions. The flush barrier has
+	// already made the tape bytes durable.
+	err := withTx(db, func(tx *sql.Tx) error {
+		// Issue #38: the part may have been RE-UPLOADED while we
+		// streamed it (or while it waited for the batch flush). Its
+		// replacement ran insertPartTx, which deleted this request and
+		// re-queued the new bytes — cataloging our tape copy would
+		// claim placement for bytes the catalog no longer vouches for.
+		var live int
+		if err := tx.QueryRow(`SELECT count(*) FROM archive_requests
+			WHERE id=$1 AND state='assigned' AND tape_id=$2`, req.ID, p.tape.ID).Scan(&live); err != nil {
+			return err
+		}
+		var curPath string
+		_ = tx.QueryRow(`SELECT COALESCE(disk_path,'') FROM object_parts
+			WHERE object_id=$1 AND part_number=$2`, req.ObjectID, req.PartNumber).Scan(&curPath)
+		if live == 0 || (curPath != "" && curPath != req.DiskPath) {
+			superseded = true
+			return markArchiveWrittenTx(tx, req.ID, false)
+		}
+		if err := tx.QueryRow(`SELECT COALESCE(MAX(archive_id),0)+1 FROM tape_files
+			WHERE tape_id=$1`, p.tape.ID).Scan(&archiveID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO tape_files
+			(tape_id, object_id, part_number, archive_id, physical_file, size_bytes)
+			VALUES ($1, $2, $3, $4, $5, $6)`,
+			p.tape.ID, req.ObjectID, int64(req.PartNumber), archiveID, p.physical, req.Size); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE tapes SET written_bytes = written_bytes + $2, updated_at=now()
+			WHERE id=$1`, p.tape.ID, req.Size); err != nil {
+			return err
+		}
+		if err := markArchiveWrittenTx(tx, req.ID, cfg.Billing); err != nil {
+			return err
+		}
+		// The part left the cache — its catalog path must go with it,
+		// or the read layer would try the deleted file. Only when it
+		// still points at OUR bytes: a part re-uploaded mid-write
+		// replaced the row's path with its own temp file (issue #38);
+		// clearing blindly would erase the NEW upload's live path.
+		if curPath == "" || curPath == req.DiskPath {
+			if _, err := tx.Exec(`UPDATE object_parts SET disk_path = NULLIF($3,'')
+				WHERE object_id=$1 AND part_number=$2`, req.ObjectID, req.PartNumber, ""); err != nil {
+				return err
+			}
+		}
+		// GLACIER only once every part of the object is on tape — a
+		// multipart upload may still be streaming parts.
+		var pend int
+		if err := tx.QueryRow(`SELECT count(*) FROM archive_requests
+			WHERE object_id=$1 AND state IN ('pending','assigned')`, req.ObjectID).Scan(&pend); err != nil {
+			return err
+		}
+		if pend == 0 {
+			if _, err := tx.Exec(`UPDATE objects SET storage_class='GLACIER', disk_path=NULL
+				WHERE id=$1`, req.ObjectID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if superseded {
+		logf(slog.LevelWarn, "worker: %s part %d superseded mid-write (re-uploaded) — its tape copy becomes dead space", req.Key, req.PartNumber)
+		_ = cfg.cache().Delete(context.Background(), req.DiskPath)
+		return nil
+	}
+	_ = cfg.cache().Delete(context.Background(), req.DiskPath)
+	mp, _ := isMultipart(db, req.ObjectID)
+	if mp {
+		logf(slog.LevelInfo, "worker: %s part %d → %s (archive_id %d)", req.Key, req.PartNumber, p.tape.Barcode, archiveID)
+	} else {
+		logf(slog.LevelInfo, "worker: %s → %s (archive_id %d)", req.Key, p.tape.Barcode, archiveID)
+	}
+	return nil
 }
 
 func partSuffix(part int) string {

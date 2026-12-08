@@ -83,11 +83,14 @@ at most ~1.7 GB). Bump to 1500000 to emulate real LTO-5 (1.5 TB).
   64k and 512k writes stream at ~85-480 MB/s, 768k/896k/1M fail).
   Tapeberg's tape writer should chunk at 256k-512k, not rely on big
   single writes.
-- **The st driver appends one filemark automatically on a write-mode
-  close.** Adding an explicit `mt weof 1` on top produces DOUBLE
-  filemarks — and a restore that seeks into the empty inter-filemark
-  gap reads zero bytes (sha256 of empty input). Writers must rely on
-  the auto-filemark, not add their own.
+- **Filemark handling differs by writer.** The one-shot `writeTapeFile`
+  path relies on the st driver's automatic filemark on write-mode close;
+  adding an explicit `mt weof 1` there produces DOUBLE filemarks (a
+  restore seeking into the empty inter-filemark gap reads zero bytes).
+  The normal worker's `tapeWriteSession` instead writes an explicit
+  `MTWEOFI` per file, which suppresses the close-time filemark, and uses
+  one `MTWEOF` with count 0 as the CTA-style flush barrier. Never add
+  extra filemarks on top of either path.
 - **Virtual media must be erased to reclaim capacity** (`mtx load` +
   `mt erase`): data files persist across mounts and daemon restarts,
   so old test data keeps a "full" tape full. `mt erase` on mhvtl is

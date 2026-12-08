@@ -8,6 +8,8 @@
 //	TAPEBERG_CHANGER      robot | manual (default robot)
 //	TAPEBERG_CHANGER_DEV  /dev/sgN for robot mode (default: auto-discover)
 //	TAPEBERG_ACK_DIR      prompt/ack dir for manual mode (default /run/tapeberg)
+//	TAPEBERG_TAPE_FLUSH_FILES  normal archive files per sync flush (default 200)
+//	TAPEBERG_TAPE_FLUSH_BYTES  normal archive bytes per sync flush (default 32GB)
 package main
 
 import (
@@ -454,6 +456,18 @@ func envPositiveInt(key string, def int) (int, error) {
 	return n, nil
 }
 
+func envPositiveInt64(key string, def int64) (int64, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < 1 {
+		return 0, fmt.Errorf("%s must be a positive integer, got %q", key, v)
+	}
+	return n, nil
+}
+
 // splitCSV splits a comma-separated env value (TAPEBERG_DRIVES); empty
 // entries dropped. Empty env → nil (single-drive rig).
 func splitCSV(v string) []string {
@@ -636,6 +650,16 @@ func LoadConfig() (Config, error) {
 	}
 	c.Billing = billing
 	c.BillingFlushSeconds = flushSeconds
+	flushFiles, err := envPositiveInt("TAPEBERG_TAPE_FLUSH_FILES", defaultTapeFlushFiles)
+	if err != nil {
+		return c, err
+	}
+	flushBytes, err := envPositiveInt64("TAPEBERG_TAPE_FLUSH_BYTES", defaultTapeFlushBytes)
+	if err != nil {
+		return c, err
+	}
+	c.TapeFlushFiles = flushFiles
+	c.TapeFlushBytes = flushBytes
 	var missing []string
 	if c.DBURL == "" {
 		missing = append(missing, "TAPEBERG_DB_URL")

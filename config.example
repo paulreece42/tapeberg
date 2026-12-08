@@ -82,6 +82,14 @@ buffer = /var/lib/tapeberg
 #part_min_bytes = 5242880
 #part_max_bytes = 5368709120
 
+# CTA-style tape write batching for normal archives: immediate filemarks
+# per file, then one synchronous MTWEOF 0 barrier after this many files
+# or bytes (whichever comes first), then catalog/cache finalization. The
+# worker also flushes at end of queue and before tape changes. 1 file
+# restores per-file synchronous flushing.
+#tape_flush_files = 200
+#tape_flush_bytes = 32000000000
+
 # In-flight jobs (archives 'assigned', restores 'restoring') from a
 # worker that DIED are reaped back to 'pending' after this many minutes
 # — at the next worker startup, which re-runs them in the same pass.

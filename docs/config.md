@@ -147,7 +147,7 @@ mtx -f $CH unload <slot> 0   # repeat for 1, 2, …
 
 | Key | Default | Meaning |
 |---|---|---|
-| `LOG_LEVEL` | `info` | Operational log verbosity for the worker and S3 service: `debug`, `info`, `warn`, `error`. Every line carries an ISO-8601 timestamp and a level token; interactive CLI output is unaffected. |
+| `LOG_LEVEL` | `info` | Operational log verbosity for the worker and S3 service: `debug`, `info`, `warn`, `error`. Every line carries an ISO-8601 timestamp and a level token; interactive CLI output is unaffected. At `info`, the worker reports queue depth, per-file tape writes, flush boundaries, restores, repack and RAIT progress, and failed archive/restore requests. `debug` adds cache/scratch operations, tape session positions, and S3 client (4xx) errors. Failed cache deletions always surface at `warn`. |
 
 ## Catalog backup
 

@@ -609,6 +609,14 @@ unl1=$(grep -c ' unload$' "$MTX_LOG" || true)
 [ "$unl1" -le 1 ] || fail "streaming: same-tape batch unloaded $unl1 times"
 grep -q 'wrote 6 file(s) in one tape session' "$WORK/stream-worker1.log" \
   || fail "streaming: six files did not share one tape session"
+grep -q 'archive queue: 6 request(s)' "$WORK/stream-worker1.log" \
+  || fail "streaming: archive queue depth was not logged"
+grep -q 'wrote e2e-stream-1 at physical 1' "$WORK/stream-worker1.log" \
+  || fail "streaming: per-file write progress was not logged"
+grep -q 'flushing 2 file(s)' "$WORK/stream-worker1.log" \
+  || fail "streaming: batch flush start was not logged"
+grep -q 'flush complete' "$WORK/stream-worker1.log" \
+  || fail "streaming: batch flush completion was not logged"
 flushes1=$(grep -c 'flushed 2 file(s)' "$WORK/stream-worker1.log" || true)
 [ "$flushes1" -eq 3 ] || fail "streaming: pass1 flush count = $flushes1, want 3"
 phys1=$($PSQL -c "SELECT string_agg(physical_file::text, ',' ORDER BY physical_file) FROM tape_files tf JOIN tapes t ON t.id=tf.tape_id WHERE t.barcode='TB0001L5'")
@@ -622,10 +630,39 @@ phys2=$($PSQL -c "SELECT string_agg(physical_file::text, ',' ORDER BY physical_f
 [ "$phys2" = "1,2,3,4,5,6,7,8" ] || fail "streaming: session close left a filemark gap: $phys2"
 for i in $(seq 1 8); do "$BIN" restore "e2e-stream-$i" 1 --bucket tapeberg >/dev/null; done
 "$BIN" worker > "$WORK/stream-restore.log" 2>&1 || fail "streaming: restore worker"
+grep -q 'restoring e2e-stream-1 from tape TB0001L5' "$WORK/stream-restore.log" \
+  || fail "streaming: restore progress was not logged"
 for i in $(seq 1 8); do
   "$BIN" get "e2e-stream-$i" --bucket tapeberg > "$WORK/stream-out-$i"
   cmp "$WORK/stream-src-$i" "$WORK/stream-out-$i" || fail "streaming: e2e-stream-$i restore mismatch"
 done
 echo "streaming: 8 files written in two sessions, one unload per pass, contiguous filemarks, byte-identical restores"
+
+say "logging: missing cache sources and failed cache cleanup are visible"
+printf 'missing-cache' > "$WORK/missing-cache-src"
+"$BIN" ingest "$WORK/missing-cache-src" e2e-missing-cache >/dev/null || fail "logging: ingest missing-cache fixture"
+loc=$($PSQL -c "SELECT disk_path FROM objects WHERE key='e2e-missing-cache' AND deleted_at IS NULL")
+[ -n "$loc" ] || fail "logging: missing-cache fixture has no cache locator"
+rm -f "$loc"
+req=$($PSQL -c "SELECT id FROM archive_requests WHERE object_id=(SELECT id FROM objects WHERE key='e2e-missing-cache') AND state='pending' ORDER BY id DESC LIMIT 1")
+[ -n "$req" ] || fail "logging: missing-cache fixture has no pending request"
+"$BIN" worker > "$WORK/missing-cache-worker.log" 2>&1 || fail "logging: worker pass with missing cache"
+grep -q 'cache read e2e-missing-cache FAILED' "$WORK/missing-cache-worker.log" \
+  || fail "logging: missing cache read was silent"
+grep -q "archive request $req FAILED: open $loc: no such file or directory" "$WORK/missing-cache-worker.log" \
+  || fail "logging: failed archive request was not logged"
+state=$($PSQL -c "SELECT state FROM archive_requests WHERE id=$req")
+[ "$state" = failed ] || fail "logging: missing cache request state = $state, want failed"
+# A non-empty directory is a cache locator delete cannot remove; the
+# failure must reach the log instead of disappearing.
+mkdir -p "$WORK/cache-dir/child"
+printf x > "$WORK/cache-dir/child/file"
+"$BIN" ingest "$WORK/missing-cache-src" e2e-cleanup-fail >/dev/null || fail "logging: ingest cleanup fixture"
+obj=$($PSQL -c "SELECT id FROM objects WHERE key='e2e-cleanup-fail' AND deleted_at IS NULL")
+$PSQL -c "UPDATE objects SET disk_path='$WORK/cache-dir' WHERE id=$obj" >/dev/null
+"$BIN" rm e2e-cleanup-fail > "$WORK/cleanup-rm.log" 2>&1 || fail "logging: rm cleanup fixture"
+grep -q "cache: delete $WORK/cache-dir FAILED (rm e2e-cleanup-fail)" "$WORK/cleanup-rm.log" \
+  || fail "logging: cache cleanup failure was silent"
+echo "logging: missing cache and failed cache cleanup are visible"
 
 printf '\nE2E PASS — all basic functions verified\n'

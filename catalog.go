@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -602,7 +603,12 @@ func markArchiveWrittenTx(tx *sql.Tx, reqID int64, bill bool) error {
 
 func failArchive(db *sql.DB, reqID int64, msg string) error {
 	_, err := db.Exec(`UPDATE archive_requests SET state='failed', error=$2, updated_at=now() WHERE id=$1`, reqID, msg)
-	return err
+	if err != nil {
+		logf(slog.LevelError, "worker: archive request %d FAILED: %s (recording failure also FAILED: %v)", reqID, msg, err)
+		return err
+	}
+	logf(slog.LevelError, "worker: archive request %d FAILED: %s", reqID, msg)
+	return nil
 }
 
 func markTapeFull(db *sql.DB, tapeID int64) error {
@@ -1311,11 +1317,15 @@ func setRetrieveState(db *sql.DB, reqID int64, state string) error {
 }
 
 func failRetrieve(db *sql.DB, reqID int64, msg string, bill bool) error {
+	logf(slog.LevelError, "worker: restore request %d FAILED: %s", reqID, msg)
 	if !bill {
 		_, err := db.Exec(`UPDATE retrieve_requests SET state='failed', error=$2, updated_at=now() WHERE id=$1`, reqID, msg)
+		if err != nil {
+			logf(slog.LevelError, "worker: restore request %d: recording failure also FAILED: %v", reqID, err)
+		}
 		return err
 	}
-	return withTx(db, func(tx *sql.Tx) error {
+	err := withTx(db, func(tx *sql.Tx) error {
 		res, err := tx.Exec(`UPDATE retrieve_requests SET state='failed', error=$2, updated_at=now() WHERE id=$1`, reqID, msg)
 		if err != nil {
 			return err
@@ -1326,6 +1336,10 @@ func failRetrieve(db *sql.DB, reqID int64, msg string, bill bool) error {
 		}
 		return nil
 	})
+	if err != nil {
+		logf(slog.LevelError, "worker: restore request %d: recording failure also FAILED: %v", reqID, err)
+	}
+	return err
 }
 
 func restoreComplete(db *sql.DB, reqID int64, expires time.Time, bytesRestored int64, bill bool) error {

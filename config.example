@@ -140,7 +140,9 @@ buffer = /var/lib/tapeberg
 # ---- Logging ---------------------------------------------------------
 # Operational log verbosity for the worker and S3 service:
 # debug | info | warn | error. Lines carry ISO-8601 timestamps and a
-# level token; interactive CLI output is unaffected.
+# level token; interactive CLI output is unaffected. info includes
+# per-file tape writes and flush boundaries; debug adds cache/scratch
+# operations and expected S3 client (4xx) errors.
 #log_level = info
 
 # ---- Catalog backup --------------------------------------------------

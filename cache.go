@@ -125,7 +125,7 @@ func (c *fileCache) Put(_ context.Context, hint string, r io.Reader) (CacheObjec
 	ok := false
 	defer func() {
 		if !ok {
-			_ = os.Remove(path)
+			_ = removeScratchLogged(path, "failed cache write")
 		}
 	}()
 	sh, mh := sha256.New(), md5.New()
@@ -414,7 +414,7 @@ func (c *s3Cache) LocalPath(ctx context.Context, locator string) (string, func()
 	ok := false
 	defer func() {
 		if !ok {
-			_ = os.Remove(path)
+			_ = removeScratchLogged(path, "failed S3 cache staging")
 		}
 	}()
 	if _, err := io.Copy(f, rc); err != nil {
@@ -425,7 +425,7 @@ func (c *s3Cache) LocalPath(ctx context.Context, locator string) (string, func()
 		return "", func() {}, err
 	}
 	ok = true
-	return path, func() { _ = os.Remove(path) }, nil
+	return path, func() { _ = removeScratchLogged(path, "S3 cache local copy") }, nil
 }
 
 func (c *s3Cache) Usage() (int64, int64, bool) { return 0, 0, false }

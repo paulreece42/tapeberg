@@ -99,7 +99,9 @@ func cmdS3Serve(cfg Config, listen string) error {
 	case <-sigCh:
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_ = srv.Shutdown(ctx)
+		if err := srv.Shutdown(ctx); err != nil {
+			logf(slog.LevelWarn, "tapeberg s3: shutdown FAILED: %v", err)
+		}
 		err := <-errCh
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			return err
@@ -347,6 +349,18 @@ func errS3(code, msg string, status int) error {
 	return &errS3T{code: code, message: msg, status: status}
 }
 
+func logS3Error(r *http.Request, err error) {
+	status := http.StatusInternalServerError
+	if se, ok := err.(*errS3T); ok {
+		status = se.status
+	}
+	level := slog.LevelError
+	if status < 500 {
+		level = slog.LevelDebug
+	}
+	logf(level, "s3: %s %s: %v", r.Method, r.URL.Path, err)
+}
+
 func writeS3Error(w http.ResponseWriter, e error) {
 	se, ok := e.(*errS3T)
 	if !ok {
@@ -490,6 +504,7 @@ func (s *s3srv) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	u, err := s.resolveUser(r)
 	if err != nil {
+		logS3Error(r, err)
 		writeS3Error(w, err)
 		return
 	}
@@ -515,6 +530,7 @@ func (s *s3srv) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	accountBucket, accountKey = bucket, key
 	if key != "" {
 		if err := checkObjectKey(key); err != nil {
+			logS3Error(r, err)
 			writeS3Error(w, err)
 			return
 		}
@@ -529,6 +545,7 @@ func (s *s3srv) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		err = s.serveObject(w, r, bucket, key)
 	}
 	if err != nil {
+		logS3Error(r, err)
 		writeS3Error(w, err)
 	}
 }
@@ -763,7 +780,7 @@ func (s *s3srv) putNewObject(w http.ResponseWriter, r *http.Request, bucket, key
 	}
 	obj, err := recordStagedObject(s.db, bucket, key, pool, owner, ownerUID, meta, st)
 	if err != nil {
-		_ = s.cfg.cache().Delete(r.Context(), st.locator)
+		_ = deleteCacheLogged(r.Context(), s.cfg.cache(), st.locator, "PUT catalog rollback")
 		if strings.Contains(err.Error(), "already exists") {
 			return errS3("OperationAborted", "key exists (v0 has no overwrite)", http.StatusConflict)
 		}
@@ -787,13 +804,13 @@ func (s *s3srv) putCloudTierExisting(w http.ResponseWriter, r *http.Request, exi
 		return stageErr(err)
 	}
 	if existing.Size == st.size && strings.EqualFold(existing.SHA256, st.sha256) {
-		_ = s.cfg.cache().Delete(r.Context(), st.locator)
+		_ = deleteCacheLogged(r.Context(), s.cfg.cache(), st.locator, "identical cloud-tier re-PUT")
 		noteUsageBytesReceived(w, st.size)
 		w.Header().Set("ETag", `"`+existing.etagOf()+`"`)
 		w.WriteHeader(http.StatusOK)
 		return nil
 	}
-	_ = s.cfg.cache().Delete(r.Context(), st.locator)
+	_ = deleteCacheLogged(r.Context(), s.cfg.cache(), st.locator, "conflicting cloud-tier re-PUT")
 	return errS3("OperationAborted", "key exists (v0 has no overwrite)", http.StatusConflict)
 }
 
@@ -1014,7 +1031,7 @@ func (s *s3srv) deleteObject(w http.ResponseWriter, r *http.Request, bucket, key
 	}
 	for _, f := range files {
 		if f != "" {
-			_ = s.cfg.cache().Delete(r.Context(), f)
+			_ = deleteCacheLogged(r.Context(), s.cfg.cache(), f, "DeleteObject "+key)
 		}
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -1244,11 +1261,11 @@ func (s *s3srv) putPart(w http.ResponseWriter, r *http.Request, bucket, key stri
 		return stageErr(err)
 	}
 	if st.Size == 0 {
-		_ = s.cfg.cache().Delete(r.Context(), st.Locator)
+		_ = deleteCacheLogged(r.Context(), s.cfg.cache(), st.Locator, "zero-length part")
 		return errS3("EntityTooSmall", "part size must be > 0 (S3 minimum is 5MB for non-final parts)", http.StatusBadRequest)
 	}
 	if s.cfg.PartMaxBytes > 0 && st.Size > s.cfg.PartMaxBytes {
-		_ = s.cfg.cache().Delete(r.Context(), st.Locator)
+		_ = deleteCacheLogged(r.Context(), s.cfg.cache(), st.Locator, "oversized part")
 		return errS3("EntityTooLarge",
 			fmt.Sprintf("part size %d exceeds the configured maximum %d (TAPEBERG_PART_MAX_BYTES)", st.Size, s.cfg.PartMaxBytes),
 			http.StatusBadRequest)
@@ -1267,11 +1284,11 @@ func (s *s3srv) putPart(w http.ResponseWriter, r *http.Request, bucket, key stri
 		}
 		return createArchiveRequest(tx, objID, pool, part)
 	}); terr != nil {
-		_ = s.cfg.cache().Delete(r.Context(), st.Locator)
+		_ = deleteCacheLogged(r.Context(), s.cfg.cache(), st.Locator, "part catalog rollback")
 		return terr
 	}
 	if oldLocator != "" && oldLocator != st.Locator {
-		_ = s.cfg.cache().Delete(r.Context(), oldLocator)
+		_ = deleteCacheLogged(r.Context(), s.cfg.cache(), oldLocator, "replaced part")
 	}
 	noteUsageBytesReceived(w, st.Size)
 	w.Header().Set("ETag", `"`+st.MD5+`"`)
@@ -1435,7 +1452,7 @@ func (s *s3srv) completeMultipart(w http.ResponseWriter, r *http.Request, bucket
 			}
 			for _, p := range paths {
 				if p != "" {
-					_ = s.cfg.cache().Delete(r.Context(), p)
+					_ = deleteCacheLogged(r.Context(), s.cfg.cache(), p, "duplicate multipart upload")
 				}
 			}
 			return writeCompleteResult(w, r, bucket, key, existing.Etag)
@@ -1480,7 +1497,7 @@ func (s *s3srv) completeMultipart(w http.ResponseWriter, r *http.Request, bucket
 	}
 	for _, op := range oldPaths {
 		if op != "" {
-			_ = s.cfg.cache().Delete(r.Context(), op)
+			_ = deleteCacheLogged(r.Context(), s.cfg.cache(), op, "unlisted multipart part")
 		}
 	}
 	return writeCompleteResult(w, r, bucket, key, etag)
@@ -1507,7 +1524,7 @@ func (s *s3srv) abortMultipart(w http.ResponseWriter, r *http.Request, bucket, k
 		return err
 	}
 	for _, p := range paths {
-		_ = s.cfg.cache().Delete(r.Context(), p)
+		_ = deleteCacheLogged(r.Context(), s.cfg.cache(), p, "AbortMultipartUpload")
 	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil
@@ -1630,7 +1647,7 @@ func newConcatReadSeekerCache(ctx context.Context, c Cache, locators []string) (
 
 func (c *concatReadSeeker) Close() {
 	for _, f := range c.parts {
-		_ = f.Close()
+		closeLogged(f, "cache reader")
 	}
 	c.parts = nil
 }

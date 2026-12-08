@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/lib/pq"
@@ -66,7 +67,9 @@ func addTape(db *sql.DB, barcode, pool string, capacity int64) error {
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		var st string
-		_ = db.QueryRow(`SELECT state FROM tapes WHERE barcode = $1`, barcode).Scan(&st)
+		if err := db.QueryRow(`SELECT state FROM tapes WHERE barcode = $1`, barcode).Scan(&st); err != nil {
+			logf(slog.LevelDebug, "tape add: existing state lookup for %s failed: %v", barcode, err)
+		}
 		if st == "retired" {
 			return fmt.Errorf("tape %s is already registered (retired) — to put it back in service: 'tapeberg tape reuse %s'", barcode, barcode)
 		}
@@ -266,7 +269,10 @@ func reuseTape(db *sql.DB, barcode string) (dropped int64, err error) {
 	if err != nil {
 		return 0, err
 	}
-	dropped, _ = res.RowsAffected()
+	dropped, err = res.RowsAffected()
+	if err != nil {
+		logf(slog.LevelWarn, "tape reuse: row count unavailable: %v", err)
+	}
 	if _, err := tx.Exec(`UPDATE tapes SET state = 'active', written_bytes = 0, updated_at = now() WHERE id = $1`, id); err != nil {
 		return 0, err
 	}

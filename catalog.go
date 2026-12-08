@@ -614,8 +614,17 @@ func markTapeRetired(db *sql.DB, tapeID int64) error {
 // pass reclaims them.
 func softDeleteObject(db *sql.DB, objectID int64) (removedFiles []string, err error) {
 	var path sql.NullString
-	err = db.QueryRow(`UPDATE objects SET deleted_at = now(), disk_path = NULL
-		WHERE id = $1 AND deleted_at IS NULL RETURNING disk_path`, objectID).Scan(&path)
+	// RETURNING on an UPDATE reports the NEW row, so selecting
+	// disk_path there would see the NULL this statement just wrote and
+	// the caller would never remove the cached bytes. Capture the old
+	// locator through a CTE and return that instead.
+	err = db.QueryRow(`WITH target AS (
+		SELECT id, disk_path FROM objects WHERE id = $1 AND deleted_at IS NULL
+	)
+	UPDATE objects o SET deleted_at = now(), disk_path = NULL
+	FROM target t
+	WHERE o.id = t.id AND o.deleted_at IS NULL
+	RETURNING t.disk_path`, objectID).Scan(&path)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil // already deleted — idempotent
 	}

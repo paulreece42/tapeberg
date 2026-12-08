@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"syscall"
@@ -36,11 +37,11 @@ func TestTapeWriteSessionNumbersAndWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &tapeWriteSession{barcode: "TEST", fd: out, nextPhysical: 7, startPhysical: 7}
-	p1, err := s.write(src)
+	p1, err := s.write(bytes.NewReader([]byte("abc")))
 	if err != nil {
 		t.Fatalf("first write: %v", err)
 	}
-	p2, err := s.write(src)
+	p2, err := s.write(bytes.NewReader([]byte("abc")))
 	if err != nil {
 		t.Fatalf("second write: %v", err)
 	}
@@ -79,7 +80,7 @@ func TestTapeWriteSessionFilemarkFailureAborts(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &tapeWriteSession{barcode: "TEST", fd: out, nextPhysical: 3, startPhysical: 3}
-	if _, err := s.write(src); !errors.Is(err, ErrTapeFull) {
+	if _, err := s.write(bytes.NewReader([]byte("payload"))); !errors.Is(err, ErrTapeFull) {
 		t.Fatalf("write error = %v, want ErrTapeFull", err)
 	}
 	if s.fd != nil || s.nextPhysical != 0 || s.files != 0 {

@@ -36,7 +36,13 @@ canonical — see [docs/database.md](docs/database.md)).
 go build -o tapeberg .
 export TAPEBERG_DB_URL=postgres://...        # catalog (db/migrations/)
 export TAPEBERG_DRIVE=/dev/nst0             # non-rewinding tape device
-export TAPEBERG_BUFFER=/var/lib/tapeberg   # disk staging area
+export TAPEBERG_BUFFER=/var/lib/tapeberg   # local cache (default)
+# ...or use an S3-compatible bucket as the cache instead:
+# export TAPEBERG_CACHE=s3
+# export TAPEBERG_CACHE_S3_ENDPOINT=http://127.0.0.1:3900
+# export TAPEBERG_CACHE_S3_BUCKET=tapeberg-cache
+# export TAPEBERG_CACHE_S3_REGION=garage
+# export TAPEBERG_CACHE_S3_KEY=... TAPEBERG_CACHE_S3_SECRET=...
 export TAPEBERG_CHANGER=manual              # or robot (autochanger)
 # notifications (optional, any mix):
 export TAPEBERG_TELEGRAM_TOKEN=... TAPEBERG_TELEGRAM_CHAT=...

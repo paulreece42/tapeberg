@@ -757,13 +757,13 @@ func (s *s3srv) putObject(w http.ResponseWriter, r *http.Request, bucket, key st
 // putNewObject stages a new object and records it. Shared by the normal
 // PUT path and cloud-tier PUTs whose key is not yet present.
 func (s *s3srv) putNewObject(w http.ResponseWriter, r *http.Request, bucket, key, pool string, owner int64, ownerUID string, meta map[string]string) error {
-	st, err := stageStream(s.cfg, requestBody(r))
+	st, err := stageStreamCtx(r.Context(), s.cfg, requestBody(r))
 	if err != nil {
 		return stageErr(err)
 	}
 	obj, err := recordStagedObject(s.db, bucket, key, pool, owner, ownerUID, meta, st)
 	if err != nil {
-		_ = os.Remove(st.path)
+		_ = s.cfg.cache().Delete(r.Context(), st.locator)
 		if strings.Contains(err.Error(), "already exists") {
 			return errS3("OperationAborted", "key exists (v0 has no overwrite)", http.StatusConflict)
 		}
@@ -782,18 +782,18 @@ func (s *s3srv) putCloudTierExisting(w http.ResponseWriter, r *http.Request, exi
 	if r.ContentLength >= 0 && existing.Size != r.ContentLength {
 		return errS3("OperationAborted", "key exists (v0 has no overwrite)", http.StatusConflict)
 	}
-	st, err := stageStream(s.cfg, requestBody(r))
+	st, err := stageStreamCtx(r.Context(), s.cfg, requestBody(r))
 	if err != nil {
 		return stageErr(err)
 	}
 	if existing.Size == st.size && strings.EqualFold(existing.SHA256, st.sha256) {
-		_ = os.Remove(st.path)
+		_ = s.cfg.cache().Delete(r.Context(), st.locator)
 		noteUsageBytesReceived(w, st.size)
 		w.Header().Set("ETag", `"`+existing.etagOf()+`"`)
 		w.WriteHeader(http.StatusOK)
 		return nil
 	}
-	_ = os.Remove(st.path)
+	_ = s.cfg.cache().Delete(r.Context(), st.locator)
 	return errS3("OperationAborted", "key exists (v0 has no overwrite)", http.StatusConflict)
 }
 
@@ -924,7 +924,7 @@ func (s *s3srv) getObject(w http.ResponseWriter, r *http.Request, bucket, key st
 	if err != nil {
 		return err
 	}
-	f, err := os.Open(obj.DiskPath)
+	f, err := s.cfg.cache().OpenSeeker(r.Context(), obj.DiskPath)
 	if err != nil {
 		return err
 	}
@@ -975,7 +975,7 @@ func (s *s3srv) getMultipart(w http.ResponseWriter, r *http.Request, obj *Object
 	if err != nil {
 		return err
 	}
-	c, err := newConcatReadSeeker(paths)
+	c, err := newConcatReadSeekerCache(r.Context(), s.cfg.cache(), paths)
 	if err != nil {
 		return err
 	}
@@ -1014,7 +1014,7 @@ func (s *s3srv) deleteObject(w http.ResponseWriter, r *http.Request, bucket, key
 	}
 	for _, f := range files {
 		if f != "" {
-			_ = os.Remove(f)
+			_ = s.cfg.cache().Delete(r.Context(), f)
 		}
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -1239,73 +1239,42 @@ func (s *s3srv) putPart(w http.ResponseWriter, r *http.Request, bucket, key stri
 	if !canSee(s.user(r), owner) {
 		return errS3("AccessDenied", "access denied", http.StatusForbidden)
 	}
-	if err := os.MkdirAll(s.cfg.BufferDir, 0o755); err != nil {
-		return err
-	}
-	if err := bufferFull(s.cfg.BufferDir, s.cfg.BufferMaxPct); err != nil {
-		return errS3("InsufficientStorage", err.Error(), http.StatusInsufficientStorage)
-	}
-	// Stage via CreateTemp with O_EXCL semantics (issue #38): the old
-	// deterministic part-<obj>-<n> path opened with os.Create — truncate
-	// in place. A re-upload of the same part number while the worker was
-	// archiving overwrote the staged bytes under the running tape write
-	// and deleted the new copy out from under it. Unique temp names make
-	// every upload its own file; the catalog row points at the real path.
-	tmp, err := os.CreateTemp(s.cfg.BufferDir, fmt.Sprintf("part-%d-%05d-*", objID, part))
+	st, err := s.cfg.cache().Put(r.Context(), fmt.Sprintf("part-%d-%05d-", objID, part), requestBody(r))
 	if err != nil {
-		return err
+		return stageErr(err)
 	}
-	dst := tmp.Name()
-	if err := tmp.Chmod(0o644); err != nil { // as os.Create gave under umask 022
-		tmp.Close()
-		os.Remove(dst)
-		return err
-	}
-	f := tmp
-	mh, sh := md5.New(), sha256.New()
-	size, err := io.Copy(io.MultiWriter(f, mh, sh), requestBody(r))
-	cerr := f.Close()
-	if err != nil {
-		_ = os.Remove(dst)
-		return err
-	}
-	if cerr != nil {
-		_ = os.Remove(dst)
-		return cerr
-	}
-	if size == 0 {
-		_ = os.Remove(dst)
+	if st.Size == 0 {
+		_ = s.cfg.cache().Delete(r.Context(), st.Locator)
 		return errS3("EntityTooSmall", "part size must be > 0 (S3 minimum is 5MB for non-final parts)", http.StatusBadRequest)
 	}
-	if s.cfg.PartMaxBytes > 0 && size > s.cfg.PartMaxBytes {
-		_ = os.Remove(dst)
+	if s.cfg.PartMaxBytes > 0 && st.Size > s.cfg.PartMaxBytes {
+		_ = s.cfg.cache().Delete(r.Context(), st.Locator)
 		return errS3("EntityTooLarge",
-			fmt.Sprintf("part size %d exceeds the configured maximum %d (TAPEBERG_PART_MAX_BYTES)", size, s.cfg.PartMaxBytes),
+			fmt.Sprintf("part size %d exceeds the configured maximum %d (TAPEBERG_PART_MAX_BYTES)", st.Size, s.cfg.PartMaxBytes),
 			http.StatusBadRequest)
 	}
 	// Record the part AND re-queue its archiving in one transaction
 	// (issue #36): the old two-step could crash between them, leaving a
 	// live part with no queue entry and no retry. The replaced part's
-	// staged/derived disk copy is unlinked after commit — owning tx with
+	// staged/derived cache copy is deleted after commit — owning tx with
 	// its bytes are catalog-only.
-	var oldPath string
+	var oldLocator string
 	if terr := withTx(s.db, func(tx *sql.Tx) error {
 		var err error
-		oldPath, err = insertPartTx(tx, objID, part, size,
-			hex.EncodeToString(mh.Sum(nil)), hex.EncodeToString(sh.Sum(nil)), dst)
+		oldLocator, err = insertPartTx(tx, objID, part, st.Size, st.MD5, st.SHA256, st.Locator)
 		if err != nil {
 			return err
 		}
 		return createArchiveRequest(tx, objID, pool, part)
 	}); terr != nil {
-		_ = os.Remove(dst)
+		_ = s.cfg.cache().Delete(r.Context(), st.Locator)
 		return terr
 	}
-	if oldPath != "" && oldPath != dst {
-		_ = os.Remove(oldPath)
+	if oldLocator != "" && oldLocator != st.Locator {
+		_ = s.cfg.cache().Delete(r.Context(), oldLocator)
 	}
-	noteUsageBytesReceived(w, size)
-	w.Header().Set("ETag", `"`+hex.EncodeToString(mh.Sum(nil))+`"`)
+	noteUsageBytesReceived(w, st.Size)
+	w.Header().Set("ETag", `"`+st.MD5+`"`)
 	w.WriteHeader(http.StatusOK)
 	return nil
 }
@@ -1466,7 +1435,7 @@ func (s *s3srv) completeMultipart(w http.ResponseWriter, r *http.Request, bucket
 			}
 			for _, p := range paths {
 				if p != "" {
-					_ = os.Remove(p)
+					_ = s.cfg.cache().Delete(r.Context(), p)
 				}
 			}
 			return writeCompleteResult(w, r, bucket, key, existing.Etag)
@@ -1511,7 +1480,7 @@ func (s *s3srv) completeMultipart(w http.ResponseWriter, r *http.Request, bucket
 	}
 	for _, op := range oldPaths {
 		if op != "" {
-			_ = os.Remove(op)
+			_ = s.cfg.cache().Delete(r.Context(), op)
 		}
 	}
 	return writeCompleteResult(w, r, bucket, key, etag)
@@ -1538,7 +1507,7 @@ func (s *s3srv) abortMultipart(w http.ResponseWriter, r *http.Request, bucket, k
 		return err
 	}
 	for _, p := range paths {
-		_ = os.Remove(p)
+		_ = s.cfg.cache().Delete(r.Context(), p)
 	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil
@@ -1584,11 +1553,25 @@ func (s *s3srv) listUploadParts(w http.ResponseWriter, r *http.Request, bucket, 
 	return xml.NewEncoder(w).Encode(out)
 }
 
-// concatReadSeeker reads across an ordered list of part files as one
+// concatReadSeeker reads across an ordered list of cache objects as one
 // virtual file — the multipart merge, including Range requests via
 // http.ServeContent.
+type readSeekCloserAt interface {
+	io.Reader
+	io.Seeker
+	io.Closer
+	ReadAt(p []byte, off int64) (int, error)
+}
+
+type readSeekCloserAtImpl struct {
+	io.Reader
+	io.Seeker
+	io.Closer
+	io.ReaderAt
+}
+
 type concatReadSeeker struct {
-	parts []*os.File
+	parts []readSeekCloserAt
 	sizes []int64
 	pos   int64
 }
@@ -1611,6 +1594,38 @@ func newConcatReadSeeker(paths []string) (*concatReadSeeker, error) {
 		c.sizes = append(c.sizes, fi.Size())
 	}
 	return c, nil
+}
+
+// newConcatReadSeekerCache opens cache locators through the configured
+// backend. S3 objects support the same range/seek semantics via minio-go's
+// Object, so multipart GET does not need local temp files.
+func newConcatReadSeekerCache(ctx context.Context, c Cache, locators []string) (*concatReadSeeker, error) {
+	out := &concatReadSeeker{}
+	for _, loc := range locators {
+		info, err := c.Stat(ctx, loc)
+		if err != nil {
+			out.Close()
+			return nil, err
+		}
+		if !info.Exists {
+			out.Close()
+			return nil, fmt.Errorf("cache object %s is missing", loc)
+		}
+		rs, err := c.OpenSeeker(ctx, loc)
+		if err != nil {
+			out.Close()
+			return nil, err
+		}
+		ra, ok := rs.(io.ReaderAt)
+		if !ok {
+			rs.Close()
+			out.Close()
+			return nil, fmt.Errorf("cache backend %s does not support ReaderAt", c.Kind())
+		}
+		out.parts = append(out.parts, readSeekCloserAtImpl{Reader: rs, Seeker: rs, Closer: rs, ReaderAt: ra})
+		out.sizes = append(out.sizes, info.Size)
+	}
+	return out, nil
 }
 
 func (c *concatReadSeeker) Close() {

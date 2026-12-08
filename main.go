@@ -4,17 +4,15 @@
 //
 //	TAPEBERG_DB_URL       required  postgres://... (see docs/database.md)
 //	TAPEBERG_DRIVE        required  non-rewinding tape device, e.g. /dev/nst1
-//	TAPEBERG_BUFFER       required  disk buffer directory (staging area)
+//	TAPEBERG_BUFFER       local cache dir (required for CACHE=file); for CACHE=s3 it is optional transient workspace
 //	TAPEBERG_CHANGER      robot | manual (default robot)
 //	TAPEBERG_CHANGER_DEV  /dev/sgN for robot mode (default: auto-discover)
 //	TAPEBERG_ACK_DIR      prompt/ack dir for manual mode (default /run/tapeberg)
 package main
 
 import (
-	"crypto/md5"
-	"crypto/sha256"
+	"context"
 	"database/sql"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -194,7 +192,7 @@ func run(args []string) error {
 	return nil
 }
 
-// cmdIngest copies src into the disk buffer and queues it for tape in
+// cmdIngest copies src into the cache and queues it for tape in
 // the bucket's pool — the same rule as S3 PutObject. Without --bucket it
 // targets the CLI's own bucket, and refuses when that bucket's pool is
 // not the one this process serves: archiving there used to follow
@@ -231,8 +229,8 @@ func cmdIngest(cfg Config, bucket string, explicit bool, src, key string) error 
 	return nil
 }
 
-// ingestStream stages r into the disk buffer, records the object, and
-// queues it for tape. Shared by the CLI and the S3 PutObject path.
+// ingestStream stages r into the cache, records the object, and queues it
+// for tape. Shared by the CLI and the S3 PutObject path.
 // owner 0 = system (CLI); S3 passes the uploading user.
 func ingestStream(db *sql.DB, cfg Config, bucket, key string, r io.Reader, pool string, owner int64) (*Object, error) {
 	return ingestStreamWithMetadata(db, cfg, bucket, key, r, pool, owner, "system", nil)
@@ -247,66 +245,38 @@ func ingestStreamWithMetadata(db *sql.DB, cfg Config, bucket, key string, r io.R
 	}
 	obj, err := recordStagedObject(db, bucket, key, pool, owner, ownerUID, meta, st)
 	if err != nil {
-		os.Remove(st.path)
+		_ = cfg.cache().Delete(context.Background(), st.locator)
 		return nil, err
 	}
 	return obj, nil
 }
 
-// stagedObject is a fully buffered upload: the bytes are on disk and
-// hashed, but no catalog row exists yet. Cloud-tier idempotent PUTs use
-// it to compare against an existing object before deciding whether to
-// keep the bytes (issue #92).
+// stagedObject is a fully buffered upload: the bytes are in the cache
+// and hashed, but no catalog row exists yet. Cloud-tier idempotent PUTs
+// use it to compare against an existing object before deciding whether
+// to keep the bytes (issue #92).
 type stagedObject struct {
-	path   string
-	size   int64
-	sha256 string
-	md5    string
+	locator string
+	size    int64
+	sha256  string
+	md5     string
 }
 
-// stageStream buffers r under a tapeberg-chosen name and hashes it.
+// stageStream buffers r under a Tapeberg-chosen cache name and hashes it.
 func stageStream(cfg Config, r io.Reader) (*stagedObject, error) {
-	if err := os.MkdirAll(cfg.BufferDir, 0o755); err != nil {
-		return nil, err
-	}
-	// Refuse before staging (issue #66): a worker stuck on a full tape
-	// must not turn arriving uploads into a full staging disk. The S3
-	// layer maps ErrBufferFull to 507 so clients back off and retry.
-	if err := bufferFull(cfg.BufferDir, cfg.BufferMaxPct); err != nil {
-		return nil, err
-	}
-	// Staged under a name tapeberg picks, never the key: S3 keys arrive
-	// decoded (%2F → '/') and never cleaned of '..' ('../../etc/x'
-	// escaped the buffer, as root), and two buckets may hold the same key.
-	// O_EXCL via CreateTemp also means a duplicate PUT can't truncate a
-	// staged copy before insertObject refuses it.
-	out, err := os.CreateTemp(cfg.BufferDir, "obj-*")
+	return stageStreamCtx(context.Background(), cfg, r)
+}
+
+func stageStreamCtx(ctx context.Context, cfg Config, r io.Reader) (*stagedObject, error) {
+	obj, err := cfg.cache().Put(ctx, "obj-", r)
 	if err != nil {
-		return nil, err
-	}
-	dst := out.Name()
-	if err := out.Chmod(0o644); err != nil { // as os.Create gave under umask 022
-		out.Close()
-		os.Remove(dst)
-		return nil, err
-	}
-	h := sha256.New()
-	mh := md5.New()
-	size, err := io.Copy(io.MultiWriter(out, h, mh), r)
-	if err != nil {
-		out.Close()
-		os.Remove(dst)
-		return nil, err
-	}
-	if err := out.Close(); err != nil {
-		os.Remove(dst)
 		return nil, err
 	}
 	return &stagedObject{
-		path:   dst,
-		size:   size,
-		sha256: hex.EncodeToString(h.Sum(nil)),
-		md5:    hex.EncodeToString(mh.Sum(nil)),
+		locator: obj.Locator,
+		size:    obj.Size,
+		sha256:  obj.SHA256,
+		md5:     obj.MD5,
 	}, nil
 }
 
@@ -315,7 +285,7 @@ func stageStream(cfg Config, r io.Reader) (*stagedObject, error) {
 func recordStagedObject(db *sql.DB, bucket, key, pool string, owner int64, ownerUID string, meta map[string]string, st *stagedObject) (*Object, error) {
 	var obj *Object
 	if err := withTx(db, func(tx *sql.Tx) error {
-		o, err := insertObject(tx, bucket, key, st.size, st.sha256, st.md5, st.path, owner, ownerUID, meta)
+		o, err := insertObject(tx, bucket, key, st.size, st.sha256, st.md5, st.locator, owner, ownerUID, meta)
 		if err != nil {
 			return err
 		}
@@ -378,27 +348,27 @@ func cmdGet(cfg Config, bucket, key string) error {
 			}
 		}
 		for _, p := range parts {
-			f, err := os.Open(p.DiskPath)
+			rc, err := cfg.cache().Get(context.Background(), p.DiskPath)
 			if err != nil {
 				return err
 			}
-			if _, err := io.Copy(os.Stdout, f); err != nil {
-				f.Close()
+			if _, err := io.Copy(os.Stdout, rc); err != nil {
+				rc.Close()
 				return err
 			}
-			f.Close()
+			rc.Close()
 		}
 		return nil
 	}
 	if obj.StorageClass != "STANDARD" || obj.DiskPath == "" {
 		return fmt.Errorf("InvalidObjectState: object is in storage class %s — run 'tapeberg restore %s' first", obj.StorageClass, restoreArgs(bucket, key))
 	}
-	f, err := os.Open(obj.DiskPath)
+	rc, err := cfg.cache().Get(context.Background(), obj.DiskPath)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	if _, err := io.Copy(os.Stdout, f); err != nil {
+	defer rc.Close()
+	if _, err := io.Copy(os.Stdout, rc); err != nil {
 		return err
 	}
 	return nil
@@ -413,17 +383,32 @@ func cmdStatus(cfg Config) error {
 	if err := printStatus(db); err != nil {
 		return err
 	}
-	if t, used, err := bufferUsage(cfg.BufferDir); err != nil {
-		fmt.Printf("buffer: (%v)\n", err)
+	if cfg.cache().Kind() == "file" {
+		// Keep the historical status shape for the default backend —
+		// monitoring/tests key off the "buffer:" line.
+		if t, used, err := bufferUsage(cfg.BufferDir); err != nil {
+			fmt.Printf("buffer: (%v)\n", err)
+		} else {
+			pct := 0
+			if t > 0 {
+				pct = int(used * 100 / t)
+			}
+			fmt.Printf("buffer: %.1f/%.1f GiB (%d%% used", float64(used)/(1<<30), float64(t)/(1<<30), pct)
+			if cfg.BufferMaxPct > 0 {
+				fmt.Printf(", upload ceiling %d%%", cfg.BufferMaxPct)
+			}
+			fmt.Println(")")
+		}
+		return nil
+	}
+	if t, used, ok := cfg.cache().Usage(); !ok {
+		fmt.Printf("cache: %s (%s backend)\n", cfg.cache().Describe(), cfg.cache().Kind())
 	} else {
 		pct := 0
 		if t > 0 {
 			pct = int(used * 100 / t)
 		}
-		fmt.Printf("buffer: %.1f/%.1f GiB (%d%% used", float64(used)/(1<<30), float64(t)/(1<<30), pct)
-		if cfg.BufferMaxPct > 0 {
-			fmt.Printf(", upload ceiling %d%%", cfg.BufferMaxPct)
-		}
+		fmt.Printf("cache: %s (%.1f/%.1f GiB, %d%% used", cfg.cache().Describe(), float64(used)/(1<<30), float64(t)/(1<<30), pct)
 		fmt.Println(")")
 	}
 	return nil
@@ -616,6 +601,13 @@ func LoadConfig() (Config, error) {
 		AckDir:           envDefault("TAPEBERG_ACK_DIR", "/run/tapeberg"),
 		Pool:             envDefault("TAPEBERG_POOL", "default"),
 		Auth:             envDefault("TAPEBERG_AUTH", "builtin"),
+		CacheKind:        envDefault("TAPEBERG_CACHE", "file"),
+		CacheS3Endpoint:  os.Getenv("TAPEBERG_CACHE_S3_ENDPOINT"),
+		CacheS3Bucket:    os.Getenv("TAPEBERG_CACHE_S3_BUCKET"),
+		CacheS3Prefix:    os.Getenv("TAPEBERG_CACHE_S3_PREFIX"),
+		CacheS3Region:    envDefault("TAPEBERG_CACHE_S3_REGION", "us-east-1"),
+		CacheS3Key:       os.Getenv("TAPEBERG_CACHE_S3_KEY"),
+		CacheS3Secret:    os.Getenv("TAPEBERG_CACHE_S3_SECRET"),
 		RepackThreshold:  envIntDefault("TAPEBERG_REPACK_THRESHOLD", 50),
 		TapeFullFloorPct: envIntDefault("TAPEBERG_TAPE_FULL_FLOOR_PCT", 5),
 		BufferMaxPct:     envIntDefault("TAPEBERG_BUFFER_MAX_PCT", 90),
@@ -629,6 +621,11 @@ func LoadConfig() (Config, error) {
 		S3Key:            os.Getenv("TAPEBERG_S3_KEY"),
 		S3Secret:         os.Getenv("TAPEBERG_S3_SECRET"),
 	}
+	pathStyle, err := envBool("TAPEBERG_CACHE_S3_PATH_STYLE", true)
+	if err != nil {
+		return c, err
+	}
+	c.CacheS3PathStyle = pathStyle
 	billing, err := envBool("TAPEBERG_BILLING", true)
 	if err != nil {
 		return c, err
@@ -646,8 +643,21 @@ func LoadConfig() (Config, error) {
 	if c.Drive == "" {
 		missing = append(missing, "TAPEBERG_DRIVE")
 	}
-	if c.BufferDir == "" {
+	kind := strings.ToLower(strings.TrimSpace(c.CacheKind))
+	if kind == "" {
+		kind = "file"
+	}
+	if kind != "file" && kind != "s3" {
+		return c, fmt.Errorf("TAPEBERG_CACHE must be 'file' or 's3'")
+	}
+	c.CacheKind = kind
+	if kind == "file" && c.BufferDir == "" {
 		missing = append(missing, "TAPEBERG_BUFFER")
+	}
+	if kind == "s3" && c.BufferDir == "" {
+		// Persistent cache data lives in the bucket; this is only a
+		// transient workspace for EC/repack/catalog backups.
+		c.BufferDir = filepath.Join(os.TempDir(), "tapeberg-cache")
 	}
 	if c.ChangerMode != "robot" && c.ChangerMode != "manual" {
 		return c, fmt.Errorf("TAPEBERG_CHANGER must be 'robot' or 'manual'")
@@ -655,6 +665,11 @@ func LoadConfig() (Config, error) {
 	if len(missing) > 0 {
 		return c, fmt.Errorf("missing environment: %s", missing)
 	}
+	cache, err := newCache(c)
+	if err != nil {
+		return c, err
+	}
+	c.CacheStore = cache
 	return c, nil
 }
 
@@ -854,7 +869,7 @@ func cmdRm(cfg Config, bucket, key string) error {
 	}
 	for _, f := range files {
 		if f != "" {
-			_ = os.Remove(f)
+			_ = cfg.cache().Delete(context.Background(), f)
 		}
 	}
 	fmt.Printf("%s: deleted (tombstoned; tape bytes reclaimed at repack)\n", key)

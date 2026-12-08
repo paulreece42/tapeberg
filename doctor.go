@@ -39,7 +39,16 @@ func cmdDoctor(cfg Config, args []string) error {
 		}
 	}
 
-	// 2. Auth backend: who may talk to the S3 endpoint (needs the catalog).
+	// 2. Cache backend: local directory or S3-compatible bucket. This is
+	// the upload path's first dependency; a missing bucket is a config
+	// error even when the tape hardware is fine.
+	if err := cfg.cache().CheckWritable(); err != nil {
+		fail("cache: %v", err)
+	} else {
+		fmt.Printf("✓ cache: %s (%s backend)\n", cfg.cache().Describe(), cfg.cache().Kind())
+	}
+
+	// 3. Auth backend: who may talk to the S3 endpoint (needs the catalog).
 	// Guarded on db — when the catalog is unreachable db is nil, and the
 	// auth check must print a warning, not panic around it.
 	if db != nil {
@@ -60,7 +69,7 @@ func cmdDoctor(cfg Config, args []string) error {
 		fmt.Printf("△ auth: catalog unreachable — auth state unknown\n")
 	}
 
-	// 3. Drive
+	// 4. Drive
 	if _, err := os.Stat(cfg.Drive); err != nil {
 		fail("drive: %s not present: %v", cfg.Drive, err)
 	} else {
@@ -80,7 +89,7 @@ func cmdDoctor(cfg Config, args []string) error {
 		}
 	}
 
-	// 3. Changer
+	// 5. Changer
 	switch cfg.ChangerMode {
 	case "robot":
 		ch, err := NewRobotChanger(cfg.ChangerDev)
@@ -103,7 +112,7 @@ func cmdDoctor(cfg Config, args []string) error {
 		}
 	}
 
-	// 4. Notifier
+	// 6. Notifier
 	n := NewNotifierFromEnv()
 	if n.Enabled() {
 		fmt.Printf("✓ notifier: %s\n", n.Channels())

@@ -720,6 +720,15 @@ OLD=$($PSQL -c "SELECT t.barcode FROM tape_files tf JOIN tapes t ON t.id=tf.tape
   || fail "repack fixture: the trio is not on one tape"
 $AWS s3api delete-object --bucket vtl --key s3e2e-del-a || fail "delete-object failed"
 $AWS s3api delete-object --bucket vtl --key s3e2e-tar-pipe || fail "multipart delete-object failed"
+# Regression: deleting a still-buffered object must remove its cache
+# file. softDeleteObject used to RETURNING the post-UPDATE disk_path
+# (NULL), so the caller never learned the file to unlink.
+$AWS s3api put-object --bucket vtl --key s3e2e-del-buffered --body "$WORK/tarsrc/hello.txt" >/dev/null \
+  || fail "put buffered-delete fixture failed"
+DP=$($PSQL -c "SELECT disk_path FROM objects WHERE bucket_id=(SELECT id FROM buckets WHERE name='vtl') AND key='s3e2e-del-buffered' AND deleted_at IS NULL")
+[ -n "$DP" ] && [ -f "$DP" ] || fail "buffered-delete fixture has no cache file"
+$AWS s3api delete-object --bucket vtl --key s3e2e-del-buffered >/dev/null || fail "buffered delete-object failed"
+[ ! -e "$DP" ] || fail "delete left the buffered cache file behind: $DP"
 if $AWS s3api head-object --bucket vtl --key s3e2e-del-a >/dev/null 2>&1; then
   fail "deleted object must 404"
 fi

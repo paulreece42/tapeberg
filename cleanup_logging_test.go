@@ -70,6 +70,30 @@ func TestRemoveScratchLoggedFailure(t *testing.T) {
 	}
 }
 
+func TestNotifyLoggedFailure(t *testing.T) {
+	old := notifyDeliver
+	notifyDeliver = func(*Notifier, string) error { return errors.New("webhook 500") }
+	defer func() { notifyDeliver = old }()
+
+	out := captureLogOutput(slog.LevelInfo, func() {
+		notifyLogged(&Notifier{WebhookURL: "http://example.invalid"}, "test message")
+	})
+	if !strings.Contains(out, "notify FAILED: webhook 500") {
+		t.Fatalf("notification failure was silent:\n%s", out)
+	}
+}
+
+type failingCloser struct{}
+
+func (failingCloser) Close() error { return errors.New("close boom") }
+
+func TestCloseLoggedFailure(t *testing.T) {
+	out := captureLogOutput(slog.LevelInfo, func() { closeLogged(failingCloser{}, "test file") })
+	if !strings.Contains(out, "test file close FAILED: close boom") {
+		t.Fatalf("close failure was silent:\n%s", out)
+	}
+}
+
 func TestUnloadLoggedFailure(t *testing.T) {
 	out := captureLogOutput(slog.LevelInfo, func() {
 		unloadLogged(failingUnloadChanger{err: errors.New("changer stuck")}, "test cleanup")

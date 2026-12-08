@@ -100,7 +100,7 @@ func ecEncodeFile(src string, k, m int, outDir, tag string) ([]shardFile, error)
 		return nil, fmt.Errorf("ec encode: %w", err)
 	}
 	for _, r := range dataR {
-		_ = r.(*os.File).Close()
+		closeLogged(r.(*os.File), "EC data shard")
 	}
 	for _, w := range parityW {
 		if err := w.(*os.File).Close(); err != nil {
@@ -190,7 +190,7 @@ func ecDecodeFile(shardPaths []string, k, m int, n int64, dst string) (temps []s
 		// Reopen every reader at position 0 (Reconstruct drained them).
 		for i := range valid {
 			if rc, ok := valid[i].(io.Closer); ok && valid[i] != nil {
-				_ = rc.Close()
+				closeLogged(rc, "EC decoder input")
 				valid[i] = nil
 			}
 			if shardPaths[i] == "" {
@@ -206,7 +206,7 @@ func ecDecodeFile(shardPaths []string, k, m int, n int64, dst string) (temps []s
 	defer func() {
 		for _, r := range valid {
 			if rc, ok := r.(io.Closer); ok {
-				_ = rc.Close()
+				closeLogged(rc, "EC decoder input")
 			}
 		}
 	}()
@@ -215,7 +215,7 @@ func ecDecodeFile(shardPaths []string, k, m int, n int64, dst string) (temps []s
 	if err != nil {
 		return temps, err
 	}
-	defer out.Close()
+	defer func() { closeLogged(out, "EC decode output") }()
 	if err := enc.Join(out, valid[:k], n); err != nil {
 		return temps, fmt.Errorf("ec join: %w", err)
 	}

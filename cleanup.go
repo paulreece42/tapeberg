@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"io"
 	"log/slog"
 	"os"
 )
@@ -62,4 +63,28 @@ func unloadDTELogged(ch MultiDriveChanger, dte int, reason string) {
 		return
 	}
 	logf(slog.LevelDebug, "worker: DTE %d unloaded (%s)", dte, reason)
+}
+
+var notifyDeliver = func(n *Notifier, text string) error { return n.Notify(text) }
+
+func notifyLogged(n *Notifier, text string) {
+	if n == nil || !n.Enabled() {
+		return
+	}
+	if err := notifyDeliver(n, text); err != nil {
+		logf(slog.LevelWarn, "notify FAILED: %v", err)
+		return
+	}
+	logf(slog.LevelDebug, "notify: delivered via %s", n.Channels())
+}
+
+func closeLogged(c io.Closer, what string) {
+	if c == nil {
+		return
+	}
+	if err := c.Close(); err != nil {
+		logf(slog.LevelWarn, "%s close FAILED: %v", what, err)
+		return
+	}
+	logf(slog.LevelDebug, "%s closed", what)
 }

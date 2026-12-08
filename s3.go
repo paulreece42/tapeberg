@@ -99,7 +99,9 @@ func cmdS3Serve(cfg Config, listen string) error {
 	case <-sigCh:
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_ = srv.Shutdown(ctx)
+		if err := srv.Shutdown(ctx); err != nil {
+			logf(slog.LevelWarn, "tapeberg s3: shutdown FAILED: %v", err)
+		}
 		err := <-errCh
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			return err
@@ -347,6 +349,18 @@ func errS3(code, msg string, status int) error {
 	return &errS3T{code: code, message: msg, status: status}
 }
 
+func logS3Error(r *http.Request, err error) {
+	status := http.StatusInternalServerError
+	if se, ok := err.(*errS3T); ok {
+		status = se.status
+	}
+	level := slog.LevelError
+	if status < 500 {
+		level = slog.LevelDebug
+	}
+	logf(level, "s3: %s %s: %v", r.Method, r.URL.Path, err)
+}
+
 func writeS3Error(w http.ResponseWriter, e error) {
 	se, ok := e.(*errS3T)
 	if !ok {
@@ -490,6 +504,7 @@ func (s *s3srv) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	u, err := s.resolveUser(r)
 	if err != nil {
+		logS3Error(r, err)
 		writeS3Error(w, err)
 		return
 	}
@@ -515,6 +530,7 @@ func (s *s3srv) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	accountBucket, accountKey = bucket, key
 	if key != "" {
 		if err := checkObjectKey(key); err != nil {
+			logS3Error(r, err)
 			writeS3Error(w, err)
 			return
 		}
@@ -529,6 +545,7 @@ func (s *s3srv) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		err = s.serveObject(w, r, bucket, key)
 	}
 	if err != nil {
+		logS3Error(r, err)
 		writeS3Error(w, err)
 	}
 }
@@ -1630,7 +1647,7 @@ func newConcatReadSeekerCache(ctx context.Context, c Cache, locators []string) (
 
 func (c *concatReadSeeker) Close() {
 	for _, f := range c.parts {
-		_ = f.Close()
+		closeLogged(f, "cache reader")
 	}
 	c.parts = nil
 }

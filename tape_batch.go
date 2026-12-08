@@ -1,5 +1,7 @@
 package main
 
+import "log/slog"
+
 const (
 	defaultTapeFlushFiles = 200
 	defaultTapeFlushBytes = int64(32_000_000_000) // CTA's default: 32 GB
@@ -47,14 +49,18 @@ func (b *archiveBatch) flush() error {
 		return nil
 	}
 	if b.flushFn != nil {
+		logf(slog.LevelInfo, "worker: flushing %d file(s) (%d bytes)", len(b.pending), b.bytes)
 		if err := b.flushFn(); err != nil {
+			logf(slog.LevelError, "worker: flush FAILED: %v", err)
 			return err
 		}
+		logf(slog.LevelInfo, "worker: flush complete (%d file(s), %d bytes)", len(b.pending), b.bytes)
 	}
 	for len(b.pending) > 0 {
 		p := b.pending[0]
 		if b.finalizeFn != nil {
 			if err := b.finalizeFn(p); err != nil {
+				logf(slog.LevelError, "worker: finalize FAILED for archive request %d: %v", p.req.ID, err)
 				return err
 			}
 		}
@@ -71,7 +77,9 @@ func (b *archiveBatch) flush() error {
 func (b *archiveBatch) abort() {
 	for _, p := range b.pending {
 		if b.abortFn != nil {
-			_ = b.abortFn(p)
+			if err := b.abortFn(p); err != nil {
+				logf(slog.LevelError, "worker: requeue FAILED for archive request %d: %v", p.req.ID, err)
+			}
 		}
 	}
 	b.pending = nil

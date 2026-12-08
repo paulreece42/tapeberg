@@ -113,6 +113,7 @@ func (s *tapeWriteSession) start(dev, barcode string) error {
 	s.nextPhysical = fn + 1
 	s.startPhysical = fn + 1
 	s.files = 0
+	logf(slog.LevelDebug, "worker: %s: tape session open at physical file %d", barcode, s.startPhysical)
 	return nil
 }
 
@@ -154,9 +155,11 @@ func (s *tapeWriteSession) flush() error {
 		return nil
 	}
 	if err := writeTapeFlush(s.fd); err != nil {
+		logf(slog.LevelError, "worker: %s: tape flush FAILED: %v", s.barcode, err)
 		return err
 	}
 	s.dirty = false
+	logf(slog.LevelDebug, "worker: %s: tape flush barrier complete", s.barcode)
 	return nil
 }
 
@@ -183,7 +186,9 @@ func (s *tapeWriteSession) close() error {
 }
 
 func (s *tapeWriteSession) abort() {
-	_ = s.close()
+	if err := s.close(); err != nil {
+		logf(slog.LevelWarn, "worker: tape session abort close FAILED: %v", err)
+	}
 }
 
 // release closes the session and unloads a tape mounted by the normal
@@ -192,7 +197,9 @@ func (s *tapeWriteSession) release(ch Changer) {
 	if s == nil {
 		return
 	}
-	_ = s.close()
+	if err := s.close(); err != nil {
+		logf(slog.LevelWarn, "worker: tape session cleanup close FAILED: %v", err)
+	}
 	if s.used {
 		if err := ch.Unload(); err != nil {
 			logf(slog.LevelError, "worker: tape session cleanup unload failed: %v", err)

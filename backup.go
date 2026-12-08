@@ -217,7 +217,9 @@ func runPgDump(cfg Config, plainPath, customPath string) error {
 	}
 	if err := dump.Start(); err != nil {
 		pgDumpOut.Close() // release gzip's stdin so it can exit
-		_ = gz.Wait()
+		if werr := gz.Wait(); werr != nil {
+			logf(slog.LevelWarn, "backup: gzip cleanup FAILED: %v", werr)
+		}
 		gzTmp.Close()
 		return fmt.Errorf("starting pg_dump: %w", err)
 	}

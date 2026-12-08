@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
+	"reflect"
 	"syscall"
 	"testing"
 	"unsafe"
@@ -23,33 +25,49 @@ func TestMTOPRequestLayout(t *testing.T) {
 }
 
 func TestTapeWriteSessionNumbersAndWrites(t *testing.T) {
-	old := writeTapeFilemark
-	writeTapeFilemark = func(*os.File) error { return nil }
-	defer func() { writeTapeFilemark = old }()
+	var ops []string
+	old := writeTapeFilemarkOp
+	writeTapeFilemarkOp = func(_ *os.File, op int16, count int32) error {
+		ops = append(ops, fmt.Sprintf("%d/%d", op, count))
+		return nil
+	}
+	defer func() { writeTapeFilemarkOp = old }()
 
 	dir := t.TempDir()
-	src := dir + "/src"
-	if err := os.WriteFile(src, []byte("abc"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	out, err := os.OpenFile(dir+"/tape", os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := &tapeWriteSession{barcode: "TEST", fd: out, nextPhysical: 7, startPhysical: 7}
-	p1, err := s.write(bytes.NewReader([]byte("abc")))
-	if err != nil {
-		t.Fatalf("first write: %v", err)
+	for i := 0; i < 3; i++ {
+		p, err := s.write(bytes.NewReader([]byte("abc")))
+		if err != nil {
+			t.Fatalf("write %d: %v", i+1, err)
+		}
+		if want := int64(7 + i); p != want {
+			t.Fatalf("physical %d = %d, want %d", i+1, p, want)
+		}
 	}
-	p2, err := s.write(bytes.NewReader([]byte("abc")))
-	if err != nil {
-		t.Fatalf("second write: %v", err)
+	if !s.dirty {
+		t.Fatal("writes should leave the session dirty until a flush")
 	}
-	if p1 != 7 || p2 != 8 {
-		t.Fatalf("physical positions = %d,%d; want 7,8", p1, p2)
+	if err := s.flush(); err != nil {
+		t.Fatalf("flush: %v", err)
 	}
-	if s.files != 2 || s.nextPhysical != 9 {
-		t.Fatalf("session state files=%d next=%d; want 2,9", s.files, s.nextPhysical)
+	want := []string{
+		fmt.Sprintf("%d/1", mtWEOFI),
+		fmt.Sprintf("%d/1", mtWEOFI),
+		fmt.Sprintf("%d/1", mtWEOFI),
+		fmt.Sprintf("%d/0", mtWEOF),
+	}
+	if !reflect.DeepEqual(ops, want) {
+		t.Fatalf("filemark ops = %v, want %v", ops, want)
+	}
+	if s.dirty {
+		t.Fatal("flush should clear dirty")
+	}
+	if s.files != 3 || s.nextPhysical != 10 {
+		t.Fatalf("session state files=%d next=%d; want 3,10", s.files, s.nextPhysical)
 	}
 	if err := s.close(); err != nil {
 		t.Fatalf("close: %v", err)
@@ -58,23 +76,60 @@ func TestTapeWriteSessionNumbersAndWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(got) != "abcabc" {
-		t.Fatalf("tape bytes = %q, want %q", got, "abcabc")
+	if string(got) != "abcabcabc" {
+		t.Fatalf("tape bytes = %q, want %q", got, "abcabcabc")
 	}
 }
 
-func TestTapeWriteSessionFilemarkFailureAborts(t *testing.T) {
-	old := writeTapeFilemark
-	writeTapeFilemark = func(*os.File) error {
-		return os.NewSyscallError("MTWEOF", syscall.ENOSPC)
+func TestTapeWriteSessionFlushFailureIsRetryable(t *testing.T) {
+	fail := true
+	old := writeTapeFilemarkOp
+	writeTapeFilemarkOp = func(_ *os.File, op int16, _ int32) error {
+		if op == mtWEOF && fail {
+			return os.NewSyscallError("MTWEOF", syscall.EIO)
+		}
+		return nil
 	}
-	defer func() { writeTapeFilemark = old }()
+	defer func() { writeTapeFilemarkOp = old }()
 
 	dir := t.TempDir()
-	src := dir + "/src"
-	if err := os.WriteFile(src, []byte("payload"), 0o644); err != nil {
+	out, err := os.OpenFile(dir+"/tape", os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
 		t.Fatal(err)
 	}
+	s := &tapeWriteSession{barcode: "TEST", fd: out, nextPhysical: 1, startPhysical: 1}
+	if _, err := s.write(bytes.NewReader([]byte("payload"))); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := s.flush(); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("flush error = %v, want EIO", err)
+	}
+	if !s.dirty || s.fd == nil {
+		t.Fatal("failed flush must leave the session dirty and open for retry")
+	}
+	fail = false
+	if err := s.flush(); err != nil {
+		t.Fatalf("retry flush: %v", err)
+	}
+	if s.dirty {
+		t.Fatal("successful retry should clear dirty")
+	}
+	if err := s.close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+}
+
+func TestTapeWriteSessionFilemarkFailureLeavesSessionOpen(t *testing.T) {
+	old := writeTapeFilemarkOp
+	writeTapeFilemarkOp = func(_ *os.File, op int16, _ int32) error {
+		if op == mtWEOFI {
+			return os.NewSyscallError("MTWEOFI", syscall.ENOSPC)
+		}
+		return nil
+	}
+	defer func() { writeTapeFilemarkOp = old }()
+
+	dir := t.TempDir()
 	out, err := os.OpenFile(dir+"/tape", os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		t.Fatal(err)
@@ -83,8 +138,14 @@ func TestTapeWriteSessionFilemarkFailureAborts(t *testing.T) {
 	if _, err := s.write(bytes.NewReader([]byte("payload"))); !errors.Is(err, ErrTapeFull) {
 		t.Fatalf("write error = %v, want ErrTapeFull", err)
 	}
-	if s.fd != nil || s.nextPhysical != 0 || s.files != 0 {
-		t.Fatalf("failed session not reset: fd=%v next=%d files=%d", s.fd != nil, s.nextPhysical, s.files)
+	if s.fd == nil {
+		t.Fatal("write error must leave the session open so the caller can flush prior files")
+	}
+	if s.files != 0 || s.nextPhysical != 3 {
+		t.Fatalf("failed write changed numbering: files=%d next=%d", s.files, s.nextPhysical)
+	}
+	if err := s.close(); err != nil {
+		t.Fatalf("close: %v", err)
 	}
 }
 

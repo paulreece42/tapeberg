@@ -604,18 +604,20 @@ for i in $(seq 1 6); do
   dd if=/dev/urandom of="$WORK/stream-src-$i" bs=4096 count=1 status=none
   "$BIN" ingest "$WORK/stream-src-$i" "e2e-stream-$i" --bucket tapeberg >/dev/null
 done
-PATH="$WORK/bin:$PATH" "$BIN" worker > "$WORK/stream-worker1.log" 2>&1 || fail "streaming: worker pass 1"
+PATH="$WORK/bin:$PATH" TAPEBERG_TAPE_FLUSH_FILES=2 TAPEBERG_TAPE_FLUSH_BYTES=32000000000 "$BIN" worker > "$WORK/stream-worker1.log" 2>&1 || fail "streaming: worker pass 1"
 unl1=$(grep -c ' unload$' "$MTX_LOG" || true)
 [ "$unl1" -le 1 ] || fail "streaming: same-tape batch unloaded $unl1 times"
 grep -q 'wrote 6 file(s) in one tape session' "$WORK/stream-worker1.log" \
   || fail "streaming: six files did not share one tape session"
+flushes1=$(grep -c 'flushed 2 file(s)' "$WORK/stream-worker1.log" || true)
+[ "$flushes1" -eq 3 ] || fail "streaming: pass1 flush count = $flushes1, want 3"
 phys1=$($PSQL -c "SELECT string_agg(physical_file::text, ',' ORDER BY physical_file) FROM tape_files tf JOIN tapes t ON t.id=tf.tape_id WHERE t.barcode='TB0001L5'")
 [ "$phys1" = "1,2,3,4,5,6" ] || fail "streaming: pass1 physical files = $phys1"
 for i in 7 8; do
   dd if=/dev/urandom of="$WORK/stream-src-$i" bs=4096 count=1 status=none
   "$BIN" ingest "$WORK/stream-src-$i" "e2e-stream-$i" --bucket tapeberg >/dev/null
 done
-PATH="$WORK/bin:$PATH" "$BIN" worker > "$WORK/stream-worker2.log" 2>&1 || fail "streaming: worker pass 2"
+PATH="$WORK/bin:$PATH" TAPEBERG_TAPE_FLUSH_FILES=2 TAPEBERG_TAPE_FLUSH_BYTES=32000000000 "$BIN" worker > "$WORK/stream-worker2.log" 2>&1 || fail "streaming: worker pass 2"
 phys2=$($PSQL -c "SELECT string_agg(physical_file::text, ',' ORDER BY physical_file) FROM tape_files tf JOIN tapes t ON t.id=tf.tape_id WHERE t.barcode='TB0001L5'")
 [ "$phys2" = "1,2,3,4,5,6,7,8" ] || fail "streaming: session close left a filemark gap: $phys2"
 for i in $(seq 1 8); do "$BIN" restore "e2e-stream-$i" 1 --bucket tapeberg >/dev/null; done

@@ -580,17 +580,24 @@ func markArchiveWritten(db *sql.DB, reqID int64, bill bool) error {
 		return err
 	}
 	return withTx(db, func(tx *sql.Tx) error {
-		res, err := tx.Exec(`UPDATE archive_requests SET state='written', written_at=now(), updated_at=now()
-			WHERE id=$1 AND state <> 'written'`, reqID)
-		if err != nil {
-			return err
-		}
-		n, _ := res.RowsAffected()
-		if n > 0 {
-			return recordArchiveRequestUsage(tx, time.Now(), reqID)
-		}
-		return nil
+		return markArchiveWrittenTx(tx, reqID, true)
 	})
+}
+
+func markArchiveWrittenTx(tx *sql.Tx, reqID int64, bill bool) error {
+	res, err := tx.Exec(`UPDATE archive_requests SET state='written', written_at=now(), updated_at=now()
+		WHERE id=$1 AND state <> 'written'`, reqID)
+	if err != nil {
+		return err
+	}
+	if !bill {
+		return nil
+	}
+	n, _ := res.RowsAffected()
+	if n > 0 {
+		return recordArchiveRequestUsage(tx, time.Now(), reqID)
+	}
+	return nil
 }
 
 func failArchive(db *sql.DB, reqID int64, msg string) error {

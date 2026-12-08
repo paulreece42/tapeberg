@@ -24,17 +24,25 @@ type mtop struct {
 	Count int32
 }
 
-// writeTapeFilemark is a seam for tests; production uses the MTWEOF ioctl.
-// MTWEOF (not MTWEOFI) is intentional: MTWEOFI returns before the drive
-// buffer is on tape, which would let the catalog claim data that a power
-// loss can still lose. The kernel also marks the stream idle after a
-// successful MTWEOF, so closing the fd does not add a second filemark.
-var writeTapeFilemark = func(f *os.File) error {
-	return ioctlFilemark(f, mtWEOF)
+// writeTapeFilemark is a seam for tests; production uses the MTWEOFI
+// ioctl for per-file marks and MTWEOF with count 0 for the single
+// end-of-batch synchronization point. The kernel also marks the stream
+// idle after a successful immediate filemark, so closing the fd does
+// not add an extra filemark.
+var writeTapeFilemarkOp = func(f *os.File, op int16, count int32) error {
+	return ioctlFilemark(f, op, count)
 }
 
-func ioctlFilemark(f *os.File, op int16) error {
-	m := mtop{Op: op, Count: 1}
+var writeTapeImmediateFilemark = func(f *os.File) error {
+	return writeTapeFilemarkOp(f, mtWEOFI, 1)
+}
+
+var writeTapeFlush = func(f *os.File) error {
+	return writeTapeFilemarkOp(f, mtWEOF, 0)
+}
+
+func ioctlFilemark(f *os.File, op int16, count int32) error {
+	m := mtop{Op: op, Count: count}
 	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), uintptr(mtIOCTop), uintptr(unsafe.Pointer(&m)))
 	if errno != 0 {
 		name := "MTWEOF"
@@ -59,6 +67,7 @@ type tapeWriteSession struct {
 	nextPhysical  int64
 	startPhysical int64
 	files         int
+	dirty         bool // writes since the last MTWEOF 0 barrier
 	used          bool // a normal archive path mounted a tape and owes an unload
 }
 
@@ -107,36 +116,54 @@ func (s *tapeWriteSession) start(dev, barcode string) error {
 	return nil
 }
 
-// write appends one file and its filemark from r. On success it returns
-// the 1-based physical file position. Any error aborts the session: a
-// partial file must never be cataloged, and the next session re-probes
-// EOD.
+// write appends one file and its immediate filemark from r. On success
+// it returns the 1-based physical file position. The filemark is
+// deliberately NOT a synchronization point: the caller must flush the
+// session (MTWEOF with count 0) before treating any catalog entry for
+// this file as durable. An error leaves the session open so the caller
+// can flush any earlier successful files before releasing it.
 func (s *tapeWriteSession) write(r io.Reader) (int64, error) {
 	if s.fd == nil {
 		return 0, fmt.Errorf("tape session is not open")
 	}
 	if err := copyToTape(s.fd, r); err != nil {
-		s.abort()
 		if errors.Is(err, syscall.ENOSPC) {
 			return 0, ErrTapeFull
 		}
 		return 0, err
 	}
-	if err := writeTapeFilemark(s.fd); err != nil {
-		s.abort()
+	if err := writeTapeImmediateFilemark(s.fd); err != nil {
 		if errors.Is(err, syscall.ENOSPC) {
 			return 0, ErrTapeFull
 		}
 		return 0, err
 	}
+	s.dirty = true
 	physical := s.nextPhysical
 	s.nextPhysical++
 	s.files++
 	return physical, nil
 }
 
-// close ends the data session. A successful MTWEOF marks the stream idle,
-// so close does not append an extra filemark.
+// flush is the CTA-style durability barrier: one MTWEOF with count 0
+// flushes all immediate filemarks and data written since the previous
+// flush without adding a filemark. The caller must invoke this before
+// committing any catalog rows or removing cached bytes for the batch.
+func (s *tapeWriteSession) flush() error {
+	if s == nil || s.fd == nil || !s.dirty {
+		return nil
+	}
+	if err := writeTapeFlush(s.fd); err != nil {
+		return err
+	}
+	s.dirty = false
+	return nil
+}
+
+// close ends the data session. It does not flush: callers must invoke
+// flush() before treating any written file as durable. The kernel marks
+// the stream idle after a successful immediate filemark, so close does
+// not append an extra filemark.
 func (s *tapeWriteSession) close() error {
 	if s == nil || s.fd == nil {
 		return nil
@@ -151,6 +178,7 @@ func (s *tapeWriteSession) close() error {
 	s.nextPhysical = 0
 	s.startPhysical = 0
 	s.files = 0
+	s.dirty = false
 	return err
 }
 

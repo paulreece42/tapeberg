@@ -81,6 +81,15 @@ belongs together*; each node's config says *what this box can reach*.
   that any process *on the same machine* can read; the S3 backend
   stores `s3://bucket/key`, which any node with the bucket credentials
   can read.
+- **Normal archive writes are batched behind a tape flush barrier.**
+  The worker writes one immediate filemark (`MTWEOFI`) per object/part,
+  then issues one `MTWEOF 0` after the configured file/byte batch (and
+  at tape changes/end of queue). Only after that barrier does it commit
+  `tape_files`, mark the request written, clear the cache locator, and
+  delete the staged bytes. A crash before the barrier leaves the cache
+  copy and pending request for retry; catalog/cache updates for each
+  placement are also one transaction. EC shards keep their own
+  per-shard synchronous path.
 
 ## Recipes
 

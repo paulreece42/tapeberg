@@ -1233,6 +1233,11 @@ type PartTapeFile struct {
 	PhysicalFile int64
 }
 
+// multipartTapeFiles returns every part's current tape placement in READ
+// order: tape by tape, physical file ascending. Parts are archived eagerly
+// as uploads finish, so part_number order can be backwards on media;
+// restore must not assume logical order or it will rewind/seek per part.
+// The read layer reassembles the logical object by part number.
 func multipartTapeFiles(db *sql.DB, objectID int64) ([]PartTapeFile, error) {
 	rows, err := db.Query(`
 		SELECT op.part_number, op.size_bytes, op.md5, op.sha256, COALESCE(op.disk_path,''),
@@ -1240,7 +1245,7 @@ func multipartTapeFiles(db *sql.DB, objectID int64) ([]PartTapeFile, error) {
 		FROM object_parts op
 		JOIN tape_files tf ON tf.object_id = op.object_id AND tf.part_number = op.part_number
 		JOIN tapes t ON t.id = tf.tape_id
-		WHERE op.object_id = $1 ORDER BY op.part_number`, objectID)
+		WHERE op.object_id = $1 ORDER BY t.barcode, tf.physical_file`, objectID)
 	if err != nil {
 		return nil, err
 	}

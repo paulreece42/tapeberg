@@ -275,6 +275,40 @@ $AWS s3api get-object --bucket vtl --key s3e2e-mp-big --range bytes=100000000-10
 dd if="$WORK/big" bs=1 skip=100000000 count=10001 status=none of="$WORK/mp-range-expected"
 cmp "$WORK/mp-range-expected" "$WORK/mp-range" || fail "ranged merge differs"
 
+say "multipart restore: read parts in physical tape order, not part order"
+# Eager archiving writes parts as their uploads finish. Upload in reverse
+# (with spacing so the queue order is deterministic) and assert the
+# restore path reads the resulting tape layout forwards, not backwards.
+dd if=/dev/urandom of="$WORK/mpr1" bs=1M count=6 status=none
+dd if=/dev/urandom of="$WORK/mpr2" bs=1M count=6 status=none
+dd if=/dev/urandom of="$WORK/mpr3" bs=1M count=1 status=none
+cat "$WORK/mpr1" "$WORK/mpr2" "$WORK/mpr3" > "$WORK/mpr-want"
+UPR=$($AWS s3api create-multipart-upload --bucket vtl --key s3e2e-mp-reverse --query UploadId --output text) \
+  || fail "reverse-part multipart initiate failed"
+declare -A MPRET
+for n in 3 2 1; do
+  MPRET[$n]=$($AWS s3api upload-part --bucket vtl --key s3e2e-mp-reverse --upload-id "$UPR" \
+    --part-number "$n" --body "$WORK/mpr$n" --query ETag --output text | tr -d '"') \
+    || fail "reverse-part upload of part $n failed"
+  sleep 1
+done
+"$BIN" worker >/dev/null || fail "worker failed archiving reverse-part fixture"
+MP_TAPES=$($PSQL -c "SELECT count(DISTINCT t.id) FROM object_parts op JOIN tape_files tf ON tf.object_id=op.object_id AND tf.part_number=op.part_number JOIN tapes t ON t.id=tf.tape_id JOIN objects o ON o.id=op.object_id WHERE o.key='s3e2e-mp-reverse'")
+[ "$MP_TAPES" = 1 ] || fail "reverse-part fixture should fit one tape, used $MP_TAPES"
+MP_PHYS=$($PSQL -c "SELECT op.part_number FROM object_parts op JOIN tape_files tf ON tf.object_id=op.object_id AND tf.part_number=op.part_number JOIN tapes t ON t.id=tf.tape_id JOIN objects o ON o.id=op.object_id WHERE o.key='s3e2e-mp-reverse' ORDER BY t.barcode, tf.physical_file")
+[ "$MP_PHYS" = $'3\n2\n1' ] || fail "reverse-part fixture did not create reverse physical order: $MP_PHYS"
+MPJSON=$(printf '{"Parts":[{"ETag":"%s","PartNumber":1},{"ETag":"%s","PartNumber":2},{"ETag":"%s","PartNumber":3}]}' \
+  "${MPRET[1]}" "${MPRET[2]}" "${MPRET[3]}")
+$AWS s3api complete-multipart-upload --bucket vtl --key s3e2e-mp-reverse --upload-id "$UPR" \
+  --multipart-upload "$MPJSON" >/dev/null || fail "reverse-part multipart complete failed"
+$AWS s3api restore-object --bucket vtl --key s3e2e-mp-reverse --restore-request Days=1 >/dev/null \
+  || fail "reverse-part restore request failed"
+"$BIN" worker > "$WORK/mp-reverse-restore.log" 2>&1 || fail "reverse-part restore worker failed"
+MP_READ=$(sed -n 's/.*worker: restoring s3e2e-mp-reverse part \([0-9][0-9]*\) from tape.*/\1/p' "$WORK/mp-reverse-restore.log")
+[ "$MP_READ" = "$MP_PHYS" ] || fail "restore read parts in order [$MP_READ], want physical tape order [$MP_PHYS]"
+$AWS s3 cp s3://vtl/s3e2e-mp-reverse "$WORK/mpr-out" >/dev/null || fail "reverse-part get failed"
+cmp "$WORK/mpr-want" "$WORK/mpr-out" || fail "reverse-part restore bytes differ"
+
 say "cloud-tier idempotency: same-bytes re-PUT, multipart re-init, duplicate complete"
 printf 'idempotent-body-A' > "$WORK/idem-a"
 printf 'idempotent-body-B' > "$WORK/idem-b"  # same length, different bytes

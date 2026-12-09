@@ -1128,11 +1128,20 @@ func ecArchive(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, ec *ECConfig
 	drives := ecDrives(cfg)
 	multi, haveMulti := ch.(MultiDriveChanger)
 	parallel := haveMulti && len(drives) > 1
-	// Never strand tapes in drives on an error path.
+	// Never strand tapes in drives: every DTE the parallel path used,
+	// and the drive the single-drive path may still hold, is released
+	// when the pass ends — success or error alike. Between batches the
+	// tapes stay mounted: LoadInto keeps each DTE occupied by the
+	// right tape (no-op when it already is) and Load swaps lazily, so
+	// per-batch unloading was pure churn (issue #106).
 	usedDTEs := 0
+	singleLoaded := false
 	defer func() {
 		for d := 0; d < usedDTEs; d++ {
 			unloadDTELogged(multi, d, "EC archive cleanup")
+		}
+		if singleLoaded {
+			unloadLogged(ch, "EC archive cleanup")
 		}
 	}()
 
@@ -1190,6 +1199,8 @@ func ecArchive(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, ec *ECConfig
 				}
 			} else if err := ch.Load(targets[i].Barcode); err != nil {
 				return failArchive(db, req.ID, "ec load "+targets[i].Barcode+": "+err.Error())
+			} else {
+				singleLoaded = true
 			}
 		}
 
@@ -1217,14 +1228,9 @@ func ecArchive(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, ec *ECConfig
 			}
 		}
 
-		// Unload before cataloging/retrying.
-		if parallel {
-			for j := range batch {
-				unloadDTELogged(multi, j, "EC shard batch")
-			}
-		} else {
-			unloadLogged(ch, "EC shard batch")
-		}
+		// No unload here: the next batch's LoadInto/Load decides per
+		// DTE whether a swap is needed, and the fail-safe above
+		// releases everything when the pass ends.
 
 		for j, i := range batch {
 			switch results[j].err {

@@ -37,6 +37,7 @@ usage:
   tapeberg tape mv <barcode>... --to <pool>   move tapes (and the objects on them) to another pool/library
   tapeberg tape set-state <barcode> active|full|retired   e.g. stop writes to a tape, or retire an empty one
   tapeberg tape reuse <barcode>      put a retired, fully dead tape back in service (erase it first)
+  tapeberg tape rm <barcode>... [--force]   unregister a tape from the catalog (retired, or --force for a never-written one)
   tapeberg pool ls                   list pools: tapes by state, bound buckets, usage, EC policy
   tapeberg pool add <name> [--description X]   create a pool (then run a worker with TAPEBERG_POOL=<name>)
   tapeberg pool rm <name>            remove an unused pool (no tapes, buckets or queued work)
@@ -538,7 +539,7 @@ func parseCapacity(s string) (int64, error) {
 
 // cmdTape manages the tape inventory.
 func cmdTape(cfg Config, args []string) error {
-	const usage = "usage: tapeberg tape ls [--pool P] [--state S] | add <barcode> [capacity] [--pool P] | mv <barcode>... --to <pool> | set-state <barcode> active|full|retired | reuse <barcode>"
+	const usage = "usage: tapeberg tape ls [--pool P] [--state S] | add <barcode> [capacity] [--pool P] | mv <barcode>... --to <pool> | set-state <barcode> active|full|retired | reuse <barcode> | rm <barcode>... [--force]"
 	if len(args) < 1 {
 		return errors.New(usage)
 	}
@@ -627,8 +628,44 @@ func cmdTape(cfg Config, args []string) error {
 		fmt.Printf("recommended before it's written: 'mt -f <drive> erase' — the deleted data is still physically on it\n")
 		fmt.Println("and occupies capacity until erased (new writes append after it and stay correct)")
 		return nil
+	case "rm":
+		// --force takes no value; positionalArgs would eat the token
+		// after it, so peel it off first.
+		force := false
+		var toks []string
+		for _, a := range args[1:] {
+			if a == "--force" {
+				force = true
+				continue
+			}
+			toks = append(toks, a)
+		}
+		barcodes := positionalArgs(toks)
+		if len(barcodes) == 0 {
+			return fmt.Errorf("usage: tapeberg tape rm <barcode>... [--force]")
+		}
+		removed := 0
+		for _, bc := range barcodes {
+			dropped, detached, err := removeTape(db, bc, force)
+			if err != nil {
+				return err
+			}
+			removed++
+			fmt.Printf("tape %s removed from the catalog", bc)
+			if dropped > 0 {
+				fmt.Printf(" (%d dead placement row(s) of deleted objects dropped)", dropped)
+			}
+			fmt.Println()
+			if detached > 0 {
+				fmt.Printf("%d past archive request(s) keep their rows but no longer name this tape\n", detached)
+			}
+		}
+		if removed > 0 {
+			fmt.Println("if any of these cartridges still sits in a library, pull it out — the next 'doctor' inventory would otherwise flag a ghost slot")
+		}
+		return nil
 	default:
-		return fmt.Errorf("unknown tape subcommand %q (have: ls add mv set-state reuse)", args[0])
+		return fmt.Errorf("unknown tape subcommand %q (have: ls add mv set-state reuse rm)", args[0])
 	}
 }
 

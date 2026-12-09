@@ -71,6 +71,7 @@ tapeberg usage trim --start-date 2026-01-01T00:00:00Z --end-date 2026-02-01T00:0
 tapeberg ack TB0003L5             # manual changer: "tape is in the drive"
 tapeberg tape add TB0004L5 1500GB # register media into $TAPEBERG_POOL (or --pool P)
 tapeberg tape ls                  # tapes: pool, state, live/dead bytes
+tapeberg tape rm TB0005L5         # unregister a tape (must be retired, or --force if never written)
 tapeberg pool ls                  # pools: tapes by state, buckets, usage, EC policy
 tapeberg pool add offsite         # new pool (give it tapes and a worker)
 tapeberg bucket ls                # buckets and the pool each is bound to

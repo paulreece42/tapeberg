@@ -26,13 +26,19 @@ var errArchiveWaiting = errors.New("archives waiting for media")
 
 // Config is the validated environment configuration (see main.go).
 type Config struct {
-	DBURL       string
-	Drive       string
-	BufferDir   string
-	ChangerMode string
-	ChangerDev  string
-	AckDir      string
-	Pool        string // tape pool this rig draws from (isolation)
+	DBURL     string
+	Drive     string
+	BufferDir string
+	// UploadBufferDir/RestoreBufferDir override BufferDir for the two
+	// cache roles. Empty means "use BufferDir". For CACHE=s3 they only
+	// relocate the transient workspace; persistent bytes stay in the
+	// configured bucket.
+	UploadBufferDir  string
+	RestoreBufferDir string
+	ChangerMode      string
+	ChangerDev       string
+	AckDir           string
+	Pool             string // tape pool this rig draws from (isolation)
 	// Schema is the Postgres schema holding the catalog (TAPEBERG_SCHEMA,
 	// default public). Used by backup-catalog's pg_dump -n; keep it in
 	// sync with the search_path the rest of the binary uses.
@@ -51,6 +57,14 @@ type Config struct {
 	// CacheStore is the constructed backend. Config values built
 	// directly may leave it nil; cache() then falls back to file.
 	CacheStore Cache
+	// UploadCacheStore/RestoreCacheStore are optional directional
+	// backends built by LoadConfig. Nil means "use CacheStore".
+	UploadCacheStore  Cache
+	RestoreCacheStore Cache
+	// UploadBackpressure makes uploads wait at the buffer ceiling for
+	// the worker instead of failing immediately with ErrBufferFull.
+	// Default false preserves the fail-fast 507 behavior.
+	UploadBackpressure bool
 	// Billing enables hourly per-user/per-bucket usage rollups for
 	// external billing. It defaults to true; false skips all usage
 	// writes in the S3 endpoint and worker (existing rollups stay
@@ -603,24 +617,25 @@ func drainRestores(db *sql.DB, cfg Config, ch Changer) error {
 	}
 }
 
-func cachePutFile(ctx context.Context, cfg Config, hint, path string) (CacheObject, error) {
+func cachePutFile(ctx context.Context, c Cache, hint, path string) (CacheObject, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return CacheObject{}, err
 	}
 	defer closeLogged(f, "cache upload source")
-	return cfg.cache().Put(ctx, hint, f)
+	return c.Put(ctx, hint, f)
 }
 
 // publishLocalCacheFile moves a file produced by an EC/restore operation
-// into the configured cache. The file backend returns it in place (it is
-// already in the cache directory); S3 uploads it and removes the scratch
-// copy.
+// into the configured restore cache. The file backend returns it in
+// place (it is already in the restore cache directory); S3 uploads it
+// and removes the scratch copy.
 func publishLocalCacheFile(ctx context.Context, cfg Config, hint, path string) (string, error) {
-	if cfg.cache().Kind() == "file" {
+	c := cfg.restoreCache()
+	if c.Kind() == "file" {
 		return path, nil
 	}
-	st, err := cachePutFile(ctx, cfg, hint, path)
+	st, err := cachePutFile(ctx, c, hint, path)
 	if err != nil {
 		return "", err
 	}
@@ -628,13 +643,17 @@ func publishLocalCacheFile(ctx context.Context, cfg Config, hint, path string) (
 	return st.Locator, nil
 }
 
-// restoreTapeToCache writes one physical tape file into the cache and
-// returns its locator plus the sha256 read from tape. S3 uses a transient
-// scratch file because tape reads need a local destination; the file
-// backend writes straight into the cache directory.
+// restoreTapeToCache writes one physical tape file into the restore
+// cache and returns its locator plus the sha256 read from tape. S3 uses
+// a transient scratch file because tape reads need a local destination;
+// the file backend writes straight into the restore cache directory.
 func restoreTapeToCache(ctx context.Context, cfg Config, hint, name, dev string, physical int64) (locator, sha string, err error) {
-	if cfg.cache().Kind() == "file" {
-		dst := filepath.Join(cfg.cache().Workspace(), name)
+	c := cfg.restoreCache()
+	if c.Kind() == "file" {
+		if err := os.MkdirAll(c.Workspace(), 0o755); err != nil {
+			return "", "", err
+		}
+		dst := filepath.Join(c.Workspace(), name)
 		sha, err := readTapeFile(dev, physical, dst)
 		if err != nil {
 			_ = removeScratchLogged(dst, "failed restore")
@@ -642,10 +661,10 @@ func restoreTapeToCache(ctx context.Context, cfg Config, hint, name, dev string,
 		}
 		return dst, sha, nil
 	}
-	if err := os.MkdirAll(cfg.cache().Workspace(), 0o755); err != nil {
+	if err := os.MkdirAll(c.Workspace(), 0o755); err != nil {
 		return "", "", err
 	}
-	tmp, err := os.CreateTemp(cfg.cache().Workspace(), name+"-*")
+	tmp, err := os.CreateTemp(c.Workspace(), name+"-*")
 	if err != nil {
 		return "", "", err
 	}
@@ -656,7 +675,7 @@ func restoreTapeToCache(ctx context.Context, cfg Config, hint, name, dev string,
 		_ = removeScratchLogged(tmpPath, "failed restore")
 		return "", "", err
 	}
-	st, perr := cachePutFile(ctx, cfg, hint, tmpPath)
+	st, perr := cachePutFile(ctx, c, hint, tmpPath)
 	_ = removeScratchLogged(tmpPath, "S3 cache restore upload")
 	if perr != nil {
 		return "", "", perr
@@ -702,7 +721,7 @@ func restoreOne(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) error {
 	}
 	dst, sha, rerr := restoreTapeToCache(context.Background(), cfg, "restore-", fmt.Sprintf("restore-%d", req.ObjectID), cfg.Drive, tf.PhysicalFile)
 	if rerr != nil {
-		_ = deleteCacheLogged(context.Background(), cfg.cache(), dst, "failed restore")
+		_ = deleteCacheLogged(context.Background(), cfg.restoreCache(), dst, "failed restore")
 		fer := failRetrieve(db, req.ID, rerr.Error(), cfg.Billing)
 		unloadLogged(ch, "failed restore")
 		if fer != nil {
@@ -711,7 +730,7 @@ func restoreOne(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) error {
 		return nil
 	}
 	if req.SHA256 != "" && sha != req.SHA256 {
-		_ = deleteCacheLogged(context.Background(), cfg.cache(), dst, "checksum mismatch")
+		_ = deleteCacheLogged(context.Background(), cfg.restoreCache(), dst, "checksum mismatch")
 		fer := failRetrieve(db, req.ID, fmt.Sprintf("checksum mismatch: tape %s gave %s, expected %s", tf.Barcode, sha, req.SHA256), cfg.Billing)
 		unloadLogged(ch, "restore checksum mismatch")
 		if fer != nil {
@@ -727,7 +746,7 @@ func restoreOne(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) error {
 		return err
 	}
 	if old != "" && old != dst {
-		_ = deleteCacheLogged(context.Background(), cfg.cache(), old, "replaced restored object")
+		_ = deleteCacheLogged(context.Background(), cfg.restoreCache(), old, "replaced restored object")
 	}
 	if err := restoreComplete(db, req.ID, time.Now().AddDate(0, 0, req.PinDays), req.ObjectSize, cfg.Billing); err != nil {
 		return err
@@ -742,6 +761,9 @@ func restoreOne(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) error {
 // restoreOneEC rebuilds a single erasure-coded object from its shard
 // stripe (with parity reconstruction when shards are missing).
 func restoreOneEC(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq, ec *ECConfig) error {
+	if err := os.MkdirAll(cfg.restoreCache().Workspace(), 0o755); err != nil {
+		return err
+	}
 	var size int64
 	if err := db.QueryRow(`SELECT size_bytes FROM objects WHERE id = $1`, req.ObjectID).Scan(&size); err != nil {
 		return err
@@ -776,7 +798,7 @@ func restoreOneEC(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq, ec *ECCo
 		return err
 	}
 	if old != "" && old != locator {
-		_ = deleteCacheLogged(context.Background(), cfg.cache(), old, "replaced restored object")
+		_ = deleteCacheLogged(context.Background(), cfg.restoreCache(), old, "replaced restored object")
 	}
 	if err := restoreComplete(db, req.ID, time.Now().AddDate(0, 0, req.PinDays), req.ObjectSize, cfg.Billing); err != nil {
 		return err
@@ -811,6 +833,9 @@ func restoreMultipart(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) erro
 	if err := setRetrieveState(db, req.ID, "restoring"); err != nil {
 		return err
 	}
+	if err := os.MkdirAll(cfg.restoreCache().Workspace(), 0o755); err != nil {
+		return err
+	}
 	// Physical placement: parts are archived eagerly as uploads finish, so
 	// logical part order may be backwards on media. multipartTapeFiles
 	// returns each tape's parts in ascending physical order; reading that
@@ -842,7 +867,7 @@ func restoreMultipart(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) erro
 			lastBar = p.Barcode
 			cur = 0
 		}
-		dst := filepath.Join(cfg.cache().Workspace(), fmt.Sprintf("part-%d-%05d", req.ObjectID, p.Number))
+		dst := filepath.Join(cfg.restoreCache().Workspace(), fmt.Sprintf("part-%d-%05d", req.ObjectID, p.Number))
 		logf(slog.LevelInfo, "worker: restoring %s part %d from tape %s (physical %d)", req.Key, p.Number, p.Barcode, p.PhysicalFile)
 		sha, newCur, rerr := readTapeFileAt(cfg.Drive, p.PhysicalFile, cur, dst)
 		if rerr != nil {
@@ -879,7 +904,7 @@ func restoreMultipart(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) erro
 			return err
 		}
 		if p.DiskPath != "" && p.DiskPath != locator {
-			_ = deleteCacheLogged(context.Background(), cfg.cache(), p.DiskPath, "replaced restored part")
+			_ = deleteCacheLogged(context.Background(), cfg.restoreCache(), p.DiskPath, "replaced restored part")
 		}
 	}
 	if err := objectToStandardMultipart(db, req.ObjectID); err != nil {
@@ -907,7 +932,7 @@ func expirySweep(db *sql.DB, cfg Config, pool string) error {
 	}
 	for _, e := range rows {
 		if e.DiskPath != "" {
-			if err := cfg.cache().Delete(context.Background(), e.DiskPath); err != nil {
+			if err := cfg.restoreCache().Delete(context.Background(), e.DiskPath); err != nil {
 				return err
 			}
 		}
@@ -917,7 +942,7 @@ func expirySweep(db *sql.DB, cfg Config, pool string) error {
 			return err
 		}
 		for _, p := range paths {
-			if err := cfg.cache().Delete(context.Background(), p); err != nil {
+			if err := cfg.restoreCache().Delete(context.Background(), p); err != nil {
 				return err
 			}
 		}
@@ -1319,7 +1344,7 @@ func ecRestorePart(db *sql.DB, cfg Config, ch Changer, objectID, partNumber int6
 		paths[i] = ""
 	}
 	for _, p := range plan {
-		tmp := fmt.Sprintf("%s/ecshard-%d-%d-%d", cfg.cache().Workspace(), objectID, partNumber, p.ShardNumber)
+		tmp := fmt.Sprintf("%s/ecshard-%d-%d-%d", cfg.restoreCache().Workspace(), objectID, partNumber, p.ShardNumber)
 		logf(slog.LevelInfo, "worker: RAIT object %d part %d: reading shard %d from %s (physical %d)",
 			objectID, partNumber, p.ShardNumber, p.Barcode, p.PhysicalFile)
 		if err := ch.Load(p.Barcode); err != nil {
@@ -1389,6 +1414,9 @@ func restoreMultipartEC(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq, ec
 	if err := setRetrieveState(db, req.ID, "restoring"); err != nil {
 		return err
 	}
+	if err := os.MkdirAll(cfg.restoreCache().Workspace(), 0o755); err != nil {
+		return err
+	}
 	restoredBytes := int64(0)
 	for _, p := range parts {
 		// A part may already be in the cache (still buffered or pinned).
@@ -1401,7 +1429,7 @@ func restoreMultipartEC(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq, ec
 				continue
 			}
 		}
-		dst := filepath.Join(cfg.cache().Workspace(), fmt.Sprintf("part-%d-%05d", req.ObjectID, p.Number))
+		dst := filepath.Join(cfg.restoreCache().Workspace(), fmt.Sprintf("part-%d-%05d", req.ObjectID, p.Number))
 		logf(slog.LevelInfo, "worker: restoring %s part %d from RAIT %d+%d", req.Key, p.Number, ec.K, ec.M)
 		if err := ecRestorePart(db, cfg, ch, req.ObjectID, int64(p.Number), ec, p.Size, p.SHA256, dst); err != nil {
 			_ = removeScratchLogged(dst, "failed EC part restore")
@@ -1423,7 +1451,7 @@ func restoreMultipartEC(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq, ec
 			return err
 		}
 		if p.DiskPath != "" && p.DiskPath != locator {
-			_ = deleteCacheLogged(context.Background(), cfg.cache(), p.DiskPath, "replaced EC-restored part")
+			_ = deleteCacheLogged(context.Background(), cfg.restoreCache(), p.DiskPath, "replaced EC-restored part")
 		}
 	}
 	if err := objectToStandardMultipart(db, req.ObjectID); err != nil {
@@ -1440,5 +1468,5 @@ func restoreMultipartEC(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq, ec
 // restorePath is where a restored copy lands: named by object id, never
 // by key (keys are client input — see checkObjectKey).
 func restorePath(cfg Config, objectID int64) string {
-	return filepath.Join(cfg.cache().Workspace(), fmt.Sprintf("restore-%d", objectID))
+	return filepath.Join(cfg.restoreCache().Workspace(), fmt.Sprintf("restore-%d", objectID))
 }

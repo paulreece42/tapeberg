@@ -47,8 +47,10 @@ unset TAPEBERG_TELEGRAM_TOKEN TAPEBERG_TELEGRAM_CHAT TAPEBERG_WEBHOOK_URL TAPEBE
 export TAPEBERG_DRIVE="$DRIVE" TAPEBERG_CHANGER=robot TAPEBERG_CHANGER_DEV="$CHANGER_DEV" TAPEBERG_POOL=vtl
 export TAPEBERG_DRIVES="$DRIVES"
 export TAPEBERG_BUFFER="$WORK/buffer"
+export TAPEBERG_UPLOAD_BUFFER="$WORK/upload-buffer"
+export TAPEBERG_RESTORE_BUFFER="$WORK/restore-buffer"
 export TAPEBERG_S3_KEY="tapeberg-test" TAPEBERG_S3_SECRET="tapeberg-test-secret"
-mkdir -p "$TAPEBERG_BUFFER"
+mkdir -p "$TAPEBERG_BUFFER" "$TAPEBERG_UPLOAD_BUFFER" "$TAPEBERG_RESTORE_BUFFER"
 
 say "isolating the catalog (scratch schema — the real catalog's rows are never touched)"
 scratch_catalog_up
@@ -106,7 +108,7 @@ SIGCURL=(curl -s --aws-sigv4 "aws:amz:us-east-1:s3" --user "$TAPEBERG_S3_KEY:$TA
 code=$("${SIGCURL[@]}" -X PUT --data-binary 'nested-ok' -o "$WORK/nested.out" -w '%{http_code}' "http://$S3L/s3e2e-keys/dir/sub/file.txt")
 [ "$code" = 200 ] || fail "signed PUT of nested key dir/sub/file.txt: HTTP $code $(cat "$WORK/nested.out")"
 dp=$($PSQL -c "SELECT o.disk_path FROM objects o JOIN buckets b ON b.id=o.bucket_id WHERE b.name='s3e2e-keys' AND o.key='dir/sub/file.txt' AND o.deleted_at IS NULL")
-case "$dp" in "$TAPEBERG_BUFFER"/obj-*) ;; *) fail "nested key staged at '$dp', want $TAPEBERG_BUFFER/obj-*";; esac
+case "$dp" in "$TAPEBERG_UPLOAD_BUFFER"/obj-*) ;; *) fail "nested key staged at '$dp', want $TAPEBERG_UPLOAD_BUFFER/obj-*";; esac
 [ "$(cat "$dp")" = nested-ok ] || fail "staged bytes of the nested key differ"
 for variant in "../escape-1" "a/../../escape-3"; do
   code=$("${SIGCURL[@]}" --path-as-is -X PUT --data-binary 'PWNED' -o "$WORK/trav.out" -w '%{http_code}' "http://$S3L/s3e2e-keys/$variant")
@@ -390,6 +392,17 @@ tar -C "$WORK/tarsrc" -cf - . | s3cmd --config "$WORK/s3cfg" put - s3://vtl/s3e2
 "$BIN" worker || fail "worker failed archiving tar-pipe parts"
 $AWS s3api restore-object --bucket vtl --key s3e2e-tar-pipe --restore-request Days=1 || fail "tar-pipe restore failed"
 "$BIN" worker || fail "worker failed restoring tar-pipe"
+# The restore cache override must receive the restored parts; the
+# upload/generic buffer must not.
+TAR_OID=$($PSQL -c "SELECT id FROM objects WHERE key='s3e2e-tar-pipe'")
+PART_DP=$($PSQL -c "SELECT disk_path FROM object_parts WHERE object_id=$TAR_OID AND part_number=1")
+case "$PART_DP" in
+  "$TAPEBERG_RESTORE_BUFFER"/part-*) ;;
+  *) fail "tar-pipe part restored to '$PART_DP', want $TAPEBERG_RESTORE_BUFFER" ;;
+esac
+if ls "$TAPEBERG_BUFFER"/part-"$TAR_OID"-* "$TAPEBERG_UPLOAD_BUFFER"/part-"$TAR_OID"-* 2>/dev/null | grep -q .; then
+  fail "tar-pipe restore wrote parts into the upload buffer"
+fi
 
 say "tar-pipe read-back: s3cmd streaming get | tar -t"
 s3cmd --config "$WORK/s3cfg" get s3://vtl/s3e2e-tar-pipe - 2>/dev/null | tar -tf - | grep -q hello.txt || fail "tar-pipe round-trip failed"
@@ -412,7 +425,7 @@ fi
 [ "$($PSQL -c "SELECT count(*) FROM archive_requests a JOIN objects o ON o.id=a.object_id WHERE o.key='s3e2e-mp-abort' AND a.state IN ('pending','assigned')")" = 0 ] || fail "abort must cancel queued archives"
 [ "$($PSQL -c "SELECT count(*) FROM tape_files tf JOIN objects o ON o.id=tf.object_id WHERE o.key='s3e2e-mp-abort'")" -ge 1 ] || fail "tombstone must keep the dead tape placements for repack accounting"
 ABOID=$($PSQL -c "SELECT id FROM objects WHERE key='s3e2e-mp-abort'")
-ls "$TAPEBERG_BUFFER"/part-"$ABOID"-* 2>/dev/null | grep -q . && fail "abort left buffered part files on disk"
+ls "$TAPEBERG_UPLOAD_BUFFER"/part-"$ABOID"-* 2>/dev/null | grep -q . && fail "abort left buffered part files on disk"
 
 # Undo the aborted part's tape footprint surgically (only ITS rows and
 # bytes — the tape may hold live data) so later placement sections see
@@ -463,7 +476,7 @@ grep -q "s3e2e-mp-stale.*tombstoned" "$WORK/janitor.log" || fail "janitor did no
 [ "$($PSQL -c "SELECT count(*) FROM objects WHERE key='s3e2e-mp-stale' AND deleted_at IS NOT NULL")" = 1 ] || fail "stale upload must be tombstoned"
 [ "$($PSQL -c "SELECT count(*) FROM archive_requests a JOIN objects o ON o.id=a.object_id WHERE o.key='s3e2e-mp-stale' AND a.state IN ('pending','assigned')")" = 0 ] || fail "janitor must cancel the stale upload's queued archives"
 [ "$($PSQL -c "SELECT count(*) FROM objects WHERE key='s3e2e-mp-fresh' AND deleted_at IS NULL AND upload_id IS NOT NULL")" = 1 ] || fail "fresh upload must NOT be expired"
-ls "$TAPEBERG_BUFFER"/part-$(  $PSQL -c "SELECT id FROM objects WHERE key='s3e2e-mp-stale'")-* 2>/dev/null | grep -q . && fail "janitor left the stale upload's buffered part on disk"
+ls "$TAPEBERG_UPLOAD_BUFFER"/part-$(  $PSQL -c "SELECT id FROM objects WHERE key='s3e2e-mp-stale'")-* 2>/dev/null | grep -q . && fail "janitor left the stale upload's buffered part on disk"
 $AWS s3api abort-multipart-upload --bucket vtl --key s3e2e-mp-fresh --upload-id "$UPID4" || fail "fresh upload cleanup abort failed"
 # Same as the abort section: undo the stale part's tape footprint so
 # later placement sections see the fill order they were designed for.

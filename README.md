@@ -191,10 +191,12 @@ bucket's pool — so a bucket maps to one tape set (see
 
 Multipart uploads work the CTA way: **parts stay parts**. Each part is
 one atomic tape file (parts are capped at 5GB by S3 clients, so every
-part fits a tape), parts archive to tape as they arrive — a
-still-streaming upload never fills the buffer disk — and GET/restore
-merge at the API layer by concatenating parts in order. Objects larger
-than any single tape just span several.
+part fits a tape), parts archive to tape as they arrive, so a stream
+larger than the staging buffer can keep going while the worker drains.
+If the client outruns the worker, the upload cache ceiling answers
+`507` (or pauses the client when `UPLOAD_BACKPRESSURE` is enabled).
+GET/restore merges at the API layer by concatenating parts in order.
+Objects larger than any single tape just span several.
 
 The tar-pipe workflow works end to end:
 
@@ -204,6 +206,11 @@ aws s3api restore-object --bucket tapeberg --key photos.tar --restore-request Da
 aws s3api head-object --bucket tapeberg --key photos.tar   # x-amz-restore: ongoing-request="false"
 s3cmd get s3://tapeberg/photos.tar - | tar xv              # streamed merged read
 ```
+
+Uploads can stage on fast NVMe while restores/pins land on a larger
+filesystem: set `TAPEBERG_UPLOAD_BUFFER` and `TAPEBERG_RESTORE_BUFFER`
+(or `upload_buffer` / `restore_buffer` in the conf file). Both fall
+back to `TAPEBERG_BUFFER`.
 
 Part sizes are policy, not just protocol: `TAPEBERG_PART_MIN_BYTES`
 (default 5MiB, S3's floor) and `TAPEBERG_PART_MAX_BYTES` (default 5GiB,

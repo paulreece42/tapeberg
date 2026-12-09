@@ -41,11 +41,28 @@ func cmdDoctor(cfg Config, args []string) error {
 
 	// 2. Cache backend: local directory or S3-compatible bucket. This is
 	// the upload path's first dependency; a missing bucket is a config
-	// error even when the tape hardware is fine.
-	if err := cfg.cache().CheckWritable(); err != nil {
-		fail("cache: %v", err)
-	} else {
-		fmt.Printf("✓ cache: %s (%s backend)\n", cfg.cache().Describe(), cfg.cache().Kind())
+	// error even when the tape hardware is fine. Check each directional
+	// cache too, so a bad restore override does not stay hidden until a
+	// restore is attempted.
+	seenCaches := map[string]bool{}
+	for _, cc := range []struct {
+		label string
+		cache Cache
+	}{
+		{"cache", cfg.cache()},
+		{"upload cache", cfg.uploadCache()},
+		{"restore cache", cfg.restoreCache()},
+	} {
+		key := fmt.Sprintf("%s|%s|%s", cc.cache.Kind(), cc.cache.Describe(), cc.cache.Workspace())
+		if seenCaches[key] {
+			continue
+		}
+		seenCaches[key] = true
+		if err := cc.cache.CheckWritable(); err != nil {
+			fail("%s: %v", cc.label, err)
+		} else {
+			fmt.Printf("✓ %s: %s (%s backend)\n", cc.label, cc.cache.Describe(), cc.cache.Kind())
+		}
 	}
 
 	// 3. Auth backend: who may talk to the S3 endpoint (needs the catalog).

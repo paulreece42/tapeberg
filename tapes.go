@@ -233,6 +233,75 @@ func setTapeState(db *sql.DB, barcode, state string) error {
 	return tx.Commit()
 }
 
+// removeTape unregisters a cartridge from the catalog entirely. The
+// guards mirror 'set-state retired' — no live files, nothing in
+// flight — and rm additionally demands the tape already be retired
+// (the operator's confirmation that nothing live remains). --force
+// covers the other legitimate case: a never-written tape registered
+// by mistake, where retiring first would be ceremony — a barcode typo
+// noticed after 'tape add', or a VTL test cartridge. Dead placement
+// rows (all objects deleted) drop like 'tape reuse' drops them; their
+// count is reported. Historical archive requests keep their rows —
+// only the tape link is detached, since the cartridge itself is being
+// forgotten.
+func removeTape(db *sql.DB, barcode string, force bool) (dropped, detached int64, err error) {
+	tx, err := db.Begin()
+	if err != nil {
+		return 0, 0, err
+	}
+	defer tx.Rollback()
+	var id int64
+	var state string
+	var written int64
+	err = tx.QueryRow(`SELECT id, state, written_bytes FROM tapes WHERE barcode = $1 FOR UPDATE`, barcode).Scan(&id, &state, &written)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, fmt.Errorf("tape %s: %w", barcode, ErrNotFound)
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	var live int
+	if err := tx.QueryRow(`SELECT count(*) FROM tape_files tf JOIN objects o ON o.id = tf.object_id
+		WHERE tf.tape_id = $1 AND o.deleted_at IS NULL`, id).Scan(&live); err != nil {
+		return 0, 0, err
+	}
+	if live > 0 {
+		return 0, 0, fmt.Errorf("tape %s still holds %d live file(s); removing it would strand them (repack empties tapes once their data is moved)", barcode, live)
+	}
+	if busy, err := tapeInFlight(tx, id); err != nil {
+		return 0, 0, err
+	} else if busy != "" {
+		return 0, 0, fmt.Errorf("tape %s is in use (%s); retry when the worker is done", barcode, busy)
+	}
+	var dead int64
+	if err := tx.QueryRow(`SELECT count(*) FROM tape_files WHERE tape_id = $1`, id).Scan(&dead); err != nil {
+		return 0, 0, err
+	}
+	if state != "retired" {
+		if written > 0 || dead > 0 {
+			return 0, 0, fmt.Errorf("tape %s is %s with %d byte(s) on it; retire it first ('tapeberg tape set-state %s retired') — rm is for tapes the catalog must forget entirely",
+				barcode, state, written, barcode)
+		}
+		if !force {
+			return 0, 0, fmt.Errorf("tape %s is %s, not retired; retire it first, or pass --force for a never-written tape", barcode, state)
+		}
+	}
+	res, err := tx.Exec(`UPDATE archive_requests SET tape_id = NULL, updated_at = now() WHERE tape_id = $1`, id)
+	if err != nil {
+		return 0, 0, err
+	}
+	detached, _ = res.RowsAffected()
+	res, err = tx.Exec(`DELETE FROM tape_files WHERE tape_id = $1`, id)
+	if err != nil {
+		return 0, 0, err
+	}
+	dropped, _ = res.RowsAffected()
+	if _, err := tx.Exec(`DELETE FROM tapes WHERE id = $1`, id); err != nil {
+		return 0, 0, err
+	}
+	return dropped, detached, tx.Commit()
+}
+
 // reuseTape returns a retired, fully dead cartridge to service: its
 // stale placement rows (all of deleted objects) are dropped and it
 // becomes an empty active tape. Writes position by the drive's own EOD

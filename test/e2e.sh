@@ -383,6 +383,42 @@ $PSQL -c "UPDATE tapes SET state='retired' WHERE barcode='$LIVE'" >/dev/null   #
 refuses "$BIN" tape reuse "$LIVE"
 $PSQL -c "UPDATE tapes SET state='active' WHERE barcode='$LIVE'" >/dev/null
 
+# rm: unregister a tape entirely (issue #115). Refuses live data, in-flight
+# work and non-retired tapes; --force covers only never-written tapes; dead
+# placement rows drop with a count; history rows survive, detached.
+refuses "$BIN" tape rm "$LIVE"                       # live data
+refuses "$BIN" tape rm NOSUCH01
+"$BIN" tape add E2E902L5 100GB --pool e2e-tp >/dev/null
+refuses "$BIN" tape rm E2E902L5                      # active: retire first, or --force
+out=$("$BIN" tape rm --force E2E902L5) || fail "tape rm --force of a never-written tape failed"
+[ "$($PSQL -c "SELECT count(*) FROM tapes WHERE barcode='E2E902L5'")" = 0 ] || fail "tape rm left the row"
+"$BIN" tape add E2E902L5 100GB --pool e2e-tp >/dev/null
+$PSQL -c "UPDATE tapes SET written_bytes=5 WHERE barcode='E2E902L5'" >/dev/null
+refuses "$BIN" tape rm --force E2E902L5              # --force is for never-written tapes only
+$PSQL -c "INSERT INTO archive_requests (object_id, state, tape_id, pool) SELECT id, 'assigned', $(tapeid E2E902L5), 'vtl' FROM objects WHERE key='e2e-tombstone'" >/dev/null
+refuses "$BIN" tape rm --force E2E902L5              # work in flight
+$PSQL -c "DELETE FROM archive_requests WHERE tape_id=$(tapeid E2E902L5) AND state='assigned'" >/dev/null
+refuses "$BIN" tape rm E2E902L5                      # not retired: retire or --force
+grep -e 'retire' -e 'force' "$WORK/refusal" >/dev/null || fail "rm refusal should point at retire/--force: $(cat "$WORK/refusal")"
+"$BIN" tape set-state E2E902L5 retired >/dev/null
+"$BIN" tape rm E2E902L5 >/dev/null || fail "tape rm of a retired empty tape failed"
+[ "$($PSQL -c "SELECT count(*) FROM tapes WHERE barcode='E2E902L5'")" = 0 ] || fail "tape rm left the row"
+"$BIN" tape add E2E903L5 100GB --pool e2e-tp >/dev/null
+$PSQL -c "INSERT INTO objects (bucket_id, key, size_bytes, deleted_at) SELECT id, 'e2e-rm-tombstone', 7, now() FROM buckets WHERE name='tapeberg'" >/dev/null
+$PSQL -c "INSERT INTO tape_files (tape_id, object_id, archive_id, physical_file, size_bytes) SELECT $(tapeid E2E903L5), id, 1, 1, 7 FROM objects WHERE key='e2e-rm-tombstone'" >/dev/null
+$PSQL -c "INSERT INTO archive_requests (object_id, state, tape_id, pool) SELECT id, 'written', $(tapeid E2E903L5), 'vtl' FROM objects WHERE key='e2e-rm-tombstone'" >/dev/null
+$PSQL -c "UPDATE tapes SET written_bytes=7, state='retired' WHERE barcode='E2E903L5'" >/dev/null
+out=$("$BIN" tape rm E2E903L5) || fail "tape rm with dead placements failed"
+echo "$out" | grep '1 dead placement' >/dev/null || fail "rm should count dropped dead placements: $out"
+[ "$($PSQL -c "SELECT count(*) FROM tape_files tf JOIN objects o ON o.id=tf.object_id WHERE o.key='e2e-rm-tombstone'")" = 0 ] || fail "rm left placement rows"
+[ "$($PSQL -c "SELECT count(*) FROM tapes WHERE barcode='E2E903L5'")" = 0 ] || fail "tape rm left the row"
+[ "$($PSQL -c "SELECT count(*) FROM archive_requests r JOIN objects o ON o.id=r.object_id WHERE o.key='e2e-rm-tombstone'")" = 1 ] \
+  || fail "rm should keep the historical archive request row"
+[ "$($PSQL -tAc "SELECT count(*) FROM archive_requests r JOIN objects o ON o.id=r.object_id WHERE o.key='e2e-rm-tombstone' AND r.tape_id IS NULL")" = 1 ] \
+  || fail "rm should detach the historical archive request from the tape"
+$PSQL -c "DELETE FROM archive_requests WHERE object_id IN (SELECT id FROM objects WHERE key='e2e-rm-tombstone');
+DELETE FROM objects WHERE key='e2e-rm-tombstone'" >/dev/null
+
 # mv: never splits an object across pools; moves sets atomically; refuses in-flight tapes.
 OBJ=$($PSQL -c "SELECT tf.object_id FROM tape_files tf JOIN objects o ON o.id=tf.object_id AND o.deleted_at IS NULL WHERE tf.tape_id=$(tapeid "$LIVE") LIMIT 1")
 $PSQL -c "INSERT INTO tape_files (tape_id, object_id, part_number, archive_id, physical_file, size_bytes) VALUES ($(tapeid "$EMPTY"), $OBJ, 99, 1, 1, 1)" >/dev/null

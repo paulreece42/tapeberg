@@ -12,8 +12,8 @@ ALTER TABLE tape_files ADD COLUMN physical_file bigint;
 UPDATE tape_files SET physical_file = archive_id;
 
 -- Rig backfill, verified by dumping the real tape (dd from /dev/nst0):
--- physical file 1 = 0 bytes (pre-existing), file 2 = NOVA-NSA.mp4
--- (sha bb7c…, size 1456150028), file 3 = real-test-1m (sha c6df…).
+-- physical file 1 = 0 bytes (pre-existing), file 2 = a 1.4 GB DVR
+-- recording (sha bb7c…), file 3 = real-test-1m (sha c6df…).
 UPDATE tape_files SET physical_file = archive_id + 1 WHERE tape_id IN (SELECT id FROM tapes WHERE barcode = '000259L5');
 
 ALTER TABLE tape_files ALTER COLUMN physical_file SET NOT NULL;

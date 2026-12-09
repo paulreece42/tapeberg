@@ -119,11 +119,11 @@ func TestPaginateStartAfterIsStrictlyAfter(t *testing.T) {
 
 func TestEscapeLikeKeepsMetacharactersLiteral(t *testing.T) {
 	cases := map[string]string{
-		"100%_files":        `100\%\_files`,
-		"plain":             "plain",
-		"a\\b":              `a\\b`,
-		"dir/sub":           "dir/sub",
-		"Zombieland (2009)": `Zombieland (2009)`,
+		"100%_files":               `100\%\_files`,
+		"plain":                    "plain",
+		"a\\b":                     `a\\b`,
+		"dir/sub":                  "dir/sub",
+		"Space Documentary (2019)": `Space Documentary (2019)`,
 	}
 	for in, want := range cases {
 		if got := escapeLike(in); got != want {

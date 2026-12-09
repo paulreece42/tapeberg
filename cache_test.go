@@ -58,7 +58,7 @@ func TestParseS3Endpoint(t *testing.T) {
 		host   string
 		secure bool
 	}{
-		{"http://192.168.18.145:8000", "192.168.18.145:8000", false},
+		{"http://192.0.2.145:8000", "192.0.2.145:8000", false},
 		{"https://s3.example.com", "s3.example.com", true},
 		{"127.0.0.1:9000", "127.0.0.1:9000", false},
 	}

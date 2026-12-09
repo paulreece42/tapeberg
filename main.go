@@ -247,7 +247,7 @@ func ingestStreamWithMetadata(db *sql.DB, cfg Config, bucket, key string, r io.R
 	}
 	obj, err := recordStagedObject(db, bucket, key, pool, owner, ownerUID, meta, st)
 	if err != nil {
-		_ = deleteCacheLogged(context.Background(), cfg.cache(), st.locator, "ingest catalog rollback")
+		_ = deleteCacheLogged(context.Background(), cfg.uploadCache(), st.locator, "ingest catalog rollback")
 		return nil, err
 	}
 	return obj, nil
@@ -270,7 +270,7 @@ func stageStream(cfg Config, r io.Reader) (*stagedObject, error) {
 }
 
 func stageStreamCtx(ctx context.Context, cfg Config, r io.Reader) (*stagedObject, error) {
-	obj, err := cfg.cache().Put(ctx, "obj-", r)
+	obj, err := cfg.uploadCache().Put(ctx, "obj-", r)
 	if err != nil {
 		return nil, err
 	}
@@ -385,21 +385,18 @@ func cmdStatus(cfg Config) error {
 	if err := printStatus(db); err != nil {
 		return err
 	}
-	if cfg.cache().Kind() == "file" {
-		// Keep the historical status shape for the default backend —
-		// monitoring/tests key off the "buffer:" line.
-		if t, used, err := bufferUsage(cfg.BufferDir); err != nil {
-			fmt.Printf("buffer: (%v)\n", err)
-		} else {
-			pct := 0
-			if t > 0 {
-				pct = int(used * 100 / t)
-			}
-			fmt.Printf("buffer: %.1f/%.1f GiB (%d%% used", float64(used)/(1<<30), float64(t)/(1<<30), pct)
-			if cfg.BufferMaxPct > 0 {
-				fmt.Printf(", upload ceiling %d%%", cfg.BufferMaxPct)
-			}
-			fmt.Println(")")
+	if cfg.uploadCache().Kind() == "file" {
+		uploadDir := cfg.BufferDir
+		if cfg.UploadBufferDir != "" {
+			uploadDir = cfg.UploadBufferDir
+		}
+		restoreDir := cfg.BufferDir
+		if cfg.RestoreBufferDir != "" {
+			restoreDir = cfg.RestoreBufferDir
+		}
+		printBufferUsage("buffer", uploadDir, cfg.BufferMaxPct)
+		if restoreDir != uploadDir {
+			printBufferUsage("restore buffer", restoreDir, 0)
 		}
 		return nil
 	}
@@ -414,6 +411,22 @@ func cmdStatus(cfg Config) error {
 		fmt.Println(")")
 	}
 	return nil
+}
+
+func printBufferUsage(label, dir string, ceilingPct int) {
+	if t, used, err := bufferUsage(dir); err != nil {
+		fmt.Printf("%s: (%v)\n", label, err)
+	} else {
+		pct := 0
+		if t > 0 {
+			pct = int(used * 100 / t)
+		}
+		fmt.Printf("%s: %.1f/%.1f GiB (%d%% used", label, float64(used)/(1<<30), float64(t)/(1<<30), pct)
+		if ceilingPct > 0 {
+			fmt.Printf(", upload ceiling %d%%", ceilingPct)
+		}
+		fmt.Println(")")
+	}
 }
 
 func envDefault(key, def string) string {
@@ -610,6 +623,8 @@ func LoadConfig() (Config, error) {
 		DBURL:            os.Getenv("TAPEBERG_DB_URL"),
 		Drive:            os.Getenv("TAPEBERG_DRIVE"),
 		BufferDir:        os.Getenv("TAPEBERG_BUFFER"),
+		UploadBufferDir:  os.Getenv("TAPEBERG_UPLOAD_BUFFER"),
+		RestoreBufferDir: os.Getenv("TAPEBERG_RESTORE_BUFFER"),
 		ChangerMode:      envDefault("TAPEBERG_CHANGER", "robot"),
 		ChangerDev:       os.Getenv("TAPEBERG_CHANGER_DEV"),
 		AckDir:           envDefault("TAPEBERG_ACK_DIR", "/run/tapeberg"),
@@ -640,6 +655,11 @@ func LoadConfig() (Config, error) {
 		return c, err
 	}
 	c.CacheS3PathStyle = pathStyle
+	backpressure, err := envBool("TAPEBERG_UPLOAD_BACKPRESSURE", false)
+	if err != nil {
+		return c, err
+	}
+	c.UploadBackpressure = backpressure
 	billing, err := envBool("TAPEBERG_BILLING", true)
 	if err != nil {
 		return c, err
@@ -694,6 +714,27 @@ func LoadConfig() (Config, error) {
 		return c, err
 	}
 	c.CacheStore = cache
+	// Directional overrides. For CACHE=file these are the upload and
+	// restore directories; for CACHE=s3 they only relocate the local
+	// transient workspace while the persistent bucket stays shared.
+	if c.UploadBufferDir != "" {
+		uc := c
+		uc.BufferDir = c.UploadBufferDir
+		u, err := newCache(uc)
+		if err != nil {
+			return c, err
+		}
+		c.UploadCacheStore = u
+	}
+	if c.RestoreBufferDir != "" {
+		rc := c
+		rc.BufferDir = c.RestoreBufferDir
+		r, err := newCache(rc)
+		if err != nil {
+			return c, err
+		}
+		c.RestoreCacheStore = r
+	}
 	return c, nil
 }
 

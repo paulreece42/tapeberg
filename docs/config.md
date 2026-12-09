@@ -44,7 +44,9 @@ live in the catalog — see [model.md](model.md).
 | `SCHEMA` | `public` | Catalog schema used by `backup-catalog`'s `pg_dump -n`. Keep it in sync with the `search_path` the rest of the binary uses; set it to run a second catalog in one database. |
 | `DRIVE` | — **required** | Non-rewinding tape device used for every single-stream read/write. Robot mode: must be the library's **DTE 0** drive. Required by *every* command (even `s3` and `user`), so set it on endpoint-only nodes too. Use the stable `/dev/tape/by-id/scsi-<serial>-nst` name, not `/dev/nstN` (see *Stable device names* below). |
 | `DRIVES` | unset (= `DRIVE` only) | All of the library's drives, comma-separated, **in DTE order**. Used for parallel RAIT shard writes; the first entry should equal `DRIVE`. |
-| `BUFFER` | — | Local staging directory for `CACHE=file` (required). For `CACHE=s3` it is only the transient workspace for EC/repack/catalog backups and defaults to `$TMPDIR/tapeberg-cache`; persistent cache bytes live in the bucket. |
+| `BUFFER` | — | Generic local staging directory for `CACHE=file` (required). For `CACHE=s3` it is only the transient workspace for EC/repack/catalog backups and defaults to `$TMPDIR/tapeberg-cache`; persistent cache bytes live in the bucket. It is the fallback for both `UPLOAD_BUFFER` and `RESTORE_BUFFER`. |
+| `UPLOAD_BUFFER` | `BUFFER` | Upload-side cache directory. For `CACHE=file`, staged uploads and multipart parts go here. For `CACHE=s3`, it only relocates the upload workspace; persistent bytes stay in the configured bucket. |
+| `RESTORE_BUFFER` | `BUFFER` | Restore-side cache directory. For `CACHE=file`, restored/pinned objects and multipart parts go here. For `CACHE=s3`, it only relocates the restore workspace; persistent bytes stay in the configured bucket. |
 | `CHANGER` | `robot` | `robot` (autochanger via `mtx`) or `manual` (a human loads tapes when pinged, then runs `tapeberg ack`). |
 | `CHANGER_DEV` | auto-discovered | Robot mode: the changer for `mtx -f`. Unset = the first `mediumx` device `lsscsi -g` lists — fine with one library, ambiguous with two. Set it to the changer's `/dev/tape/by-id/…-changer` name. **Not** `/dev/schN`: `mtx` fails on it (`READ ELEMENT STATUS Command Failed`). |
 | `ACK_DIR` | `/run/tapeberg` | Manual mode: where the worker writes its prompt and `tapeberg ack` writes the acknowledgement. |
@@ -52,10 +54,28 @@ live in the catalog — see [model.md](model.md).
 
 ## Cache backend
 
-`CACHE` selects where staged uploads and restored/pinned objects live.
+`CACHE` selects where staged uploads and restored/pinned objects live by
+default. `UPLOAD_BUFFER` and `RESTORE_BUFFER` override that choice for the
+two directions independently; either one falls back to `BUFFER` when
+unset. This lets a node stage uploads on fast NVMe while restoring onto
+a larger, slower filesystem:
+
+```ini
+cache           = file
+buffer          = /var/lib/tapeberg   # generic fallback + worker lock
+upload_buffer   = /nvme/tapeberg      # uploads/multipart parts
+restore_buffer  = /hdd/tapeberg       # restored/pinned bytes
+```
+
+The worker lock and generic transient workspace stay under `BUFFER`.
+For `CACHE=s3`, the persistent bucket remains shared; the directional
+buffer settings only relocate local transient workspaces. Separate
+upload/restore buckets are not currently configurable.
 Every `CACHE*` key works in the conf file as well as the environment:
 `cache_s3_endpoint = http://...` is equivalent to
 `TAPEBERG_CACHE_S3_ENDPOINT=http://...` (environment wins if both are set).
+The directional `UPLOAD_BUFFER` / `RESTORE_BUFFER` and
+`UPLOAD_BACKPRESSURE` keys work the same way.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -125,7 +145,8 @@ mtx -f $CH unload <slot> 0   # repeat for 1, 2, …
 | `TAPE_FLUSH_BYTES` | `32000000000` (32 GB) | Byte half of the same threshold; whichever of files/bytes is reached first triggers the flush. EC shards use their own per-shard synchronous path. |
 | `STALE_JOB_MINUTES` | `30` | In-flight jobs (archives `assigned`, restores `restoring`) whose `assigned_at` is older than this are reaped back to `pending` at worker startup, which then redoes them in the same pass. Recovers a worker killed mid-job without manual SQL; `0` reaps any in-flight row (single-worker rigs). |
 | `TAPE_FULL_FLOOR_PCT` | `5` | Percent of a tape's capacity that must remain FREE for pickTape to hand it new writes; below that the tape counts as "full enough" and is skipped unless nothing else fits (manual changers shouldn't be asked to swap tapes for the last dribble, and `written_bytes` drifts a few percent from real media). `0` disables the floor. |
-| `BUFFER_MAX_PCT` | `90` | `CACHE=file` only: refuse uploads (S3: `507 InsufficientStorage`, answered on the request headers before the body drains) once the filesystem the staging buffer lives on is this percent full. The S3 backend has no local-disk ceiling; `BUFFER_MAX_PCT` is ignored there. `0` disables. |
+| `BUFFER_MAX_PCT` | `90` | `CACHE=file` only: refuse uploads (S3: `507 InsufficientStorage`, answered on the request headers before the body drains) once the filesystem the upload cache lives on is this percent full. The S3 backend has no local-disk ceiling; `BUFFER_MAX_PCT` is ignored there. `0` disables. |
+| `UPLOAD_BACKPRESSURE` | `false` | When true, an upload that hits the `BUFFER_MAX_PCT` ceiling waits for the worker to free cache space instead of failing with `507`. The client naturally slows or pauses (tar pipes block, s3cmd stops reading stdin); each wait is logged. Off by default to preserve fail-fast behavior. Has no effect when `BUFFER_MAX_PCT=0` or for `CACHE=s3`. |
 
 ## S3 endpoint
 

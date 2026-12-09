@@ -6,13 +6,16 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
@@ -66,6 +69,96 @@ func (c Config) cache() Cache {
 		return c.CacheStore
 	}
 	return &fileCache{root: c.BufferDir, workspace: c.BufferDir, maxPct: c.BufferMaxPct}
+}
+
+// uploadCache returns the cache used for staged uploads. A directional
+// override falls back to the generic cache. For CACHE=file the override
+// is a directory; for CACHE=s3 it is only the transient workspace (the
+// persistent bucket remains the generic one).
+func (c Config) uploadCache() Cache {
+	var base Cache
+	switch {
+	case c.UploadCacheStore != nil:
+		base = c.UploadCacheStore
+	case c.CacheStore != nil:
+		base = c.CacheStore
+	default:
+		root := c.BufferDir
+		if c.UploadBufferDir != "" {
+			root = c.UploadBufferDir
+		}
+		base = &fileCache{root: root, workspace: root, maxPct: c.BufferMaxPct}
+	}
+	if c.UploadBackpressure && base.Kind() == "file" {
+		return &backpressureCache{Cache: base, poll: time.Second}
+	}
+	return base
+}
+
+// restoreCache returns the cache used for restored/pinned bytes. A
+// directional override falls back to the generic cache.
+func (c Config) restoreCache() Cache {
+	if c.RestoreCacheStore != nil {
+		return c.RestoreCacheStore
+	}
+	if c.CacheStore != nil {
+		return c.CacheStore
+	}
+	root := c.BufferDir
+	if c.RestoreBufferDir != "" {
+		root = c.RestoreBufferDir
+	}
+	return &fileCache{root: root, workspace: root, maxPct: c.BufferMaxPct}
+}
+
+// backpressureCache wraps an upload cache so a full buffer waits for
+// the worker to drain instead of failing the request immediately.
+type backpressureCache struct {
+	Cache
+	poll time.Duration
+}
+
+func (c *backpressureCache) Put(ctx context.Context, hint string, r io.Reader) (CacheObject, error) {
+	poll := c.poll
+	if poll <= 0 {
+		poll = time.Second
+	}
+	waited := false
+	lastLog := time.Time{}
+	for {
+		err := c.CheckWritable()
+		if err == nil {
+			st, perr := c.Cache.Put(ctx, hint, r)
+			if perr == nil || !errors.Is(perr, ErrBufferFull) {
+				return st, perr
+			}
+			// A concurrent upload consumed the headroom between our
+			// check and the inner Put's check; wait and retry. Put has
+			// not consumed the body in that case.
+			err = perr
+		}
+		if !errors.Is(err, ErrBufferFull) {
+			return CacheObject{}, err
+		}
+		now := time.Now()
+		if !waited {
+			logf(slog.LevelInfo, "upload backpressure: buffer full; waiting for worker to drain (%v)", err)
+			waited = true
+			lastLog = now
+		} else if now.Sub(lastLog) >= 30*time.Second {
+			logf(slog.LevelInfo, "upload backpressure: still waiting for cache space (%v)", err)
+			lastLog = now
+		}
+		t := time.NewTimer(poll)
+		select {
+		case <-ctx.Done():
+			if !t.Stop() {
+				<-t.C
+			}
+			return CacheObject{}, ctx.Err()
+		case <-t.C:
+		}
+	}
 }
 
 func newCache(c Config) (Cache, error) {

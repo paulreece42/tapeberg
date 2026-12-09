@@ -54,6 +54,12 @@ changer = manual
 # worker lock, so workers sharing a buffer run one at a time.
 buffer = /var/lib/tapeberg
 
+# Optional directional overrides. Uploads can stage on fast NVMe while
+# restores/pins use a larger filesystem. Either unset value falls back
+# to buffer.
+#upload_buffer = /nvme/tapeberg
+#restore_buffer = /hdd/tapeberg
+
 # S3 cache settings (cache=s3). The bucket must already exist.
 #cache_s3_endpoint = http://127.0.0.1:3900
 #cache_s3_bucket = tapeberg-cache
@@ -112,6 +118,12 @@ buffer = /var/lib/tapeberg
 # tape from filling the disk with staged objects. 0 disables the
 # ceiling.
 #buffer_max_pct = 90
+
+# When true, uploads that hit the buffer ceiling wait for the worker to
+# free space instead of failing with 507. This applies natural
+# backpressure to tar/s3cmd pipelines, but can look like a stall. Off by
+# default.
+#upload_backpressure = false
 
 # ---- Billing / usage accounting ------------------------------------
 # Per-user/per-bucket hourly usage rollups for `tapeberg usage show`.

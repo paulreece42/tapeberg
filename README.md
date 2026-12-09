@@ -207,10 +207,14 @@ aws s3api head-object --bucket tapeberg --key photos.tar   # x-amz-restore: ongo
 s3cmd get s3://tapeberg/photos.tar - | tar xv              # streamed merged read
 ```
 
-Uploads can stage on fast NVMe while restores/pins land on a larger
-filesystem: set `TAPEBERG_UPLOAD_BUFFER` and `TAPEBERG_RESTORE_BUFFER`
-(or `upload_buffer` / `restore_buffer` in the conf file). Both fall
-back to `TAPEBERG_BUFFER`.
+Uploads can stage on fast NVMe while restores/pins land in an S3
+bucket: set `TAPEBERG_UPLOAD_CACHE` / `TAPEBERG_RESTORE_CACHE` (or
+`upload_cache` / `restore_cache` in the conf file) to choose each
+backend independently, with `UPLOAD_CACHE_S3_*` /
+`RESTORE_CACHE_S3_*` overriding the generic `CACHE_S3_*` settings. The
+`TAPEBERG_UPLOAD_BUFFER` / `TAPEBERG_RESTORE_BUFFER` directories still
+control the file roots (or transient workspaces for S3) and fall back
+to `TAPEBERG_BUFFER`.
 
 Part sizes are policy, not just protocol: `TAPEBERG_PART_MIN_BYTES`
 (default 5MiB, S3's floor) and `TAPEBERG_PART_MAX_BYTES` (default 5GiB,

@@ -941,7 +941,7 @@ func (s *s3srv) getObject(w http.ResponseWriter, r *http.Request, bucket, key st
 	if err != nil {
 		return err
 	}
-	f, err := s.cfg.cache().OpenSeeker(r.Context(), obj.DiskPath)
+	f, err := s.cfg.cacheForLocator(obj.DiskPath).OpenSeeker(r.Context(), obj.DiskPath)
 	if err != nil {
 		return err
 	}
@@ -992,7 +992,7 @@ func (s *s3srv) getMultipart(w http.ResponseWriter, r *http.Request, obj *Object
 	if err != nil {
 		return err
 	}
-	c, err := newConcatReadSeekerCache(r.Context(), s.cfg.cache(), paths)
+	c, err := newConcatReadSeekerCacheFor(r.Context(), s.cfg.cacheForLocator, paths)
 	if err != nil {
 		return err
 	}
@@ -1031,7 +1031,7 @@ func (s *s3srv) deleteObject(w http.ResponseWriter, r *http.Request, bucket, key
 	}
 	for _, f := range files {
 		if f != "" {
-			_ = deleteCacheLogged(r.Context(), s.cfg.cache(), f, "DeleteObject "+key)
+			_ = deleteCacheLogged(r.Context(), s.cfg.cacheForLocator(f), f, "DeleteObject "+key)
 		}
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -1613,12 +1613,21 @@ func newConcatReadSeeker(paths []string) (*concatReadSeeker, error) {
 	return c, nil
 }
 
-// newConcatReadSeekerCache opens cache locators through the configured
-// backend. S3 objects support the same range/seek semantics via minio-go's
-// Object, so multipart GET does not need local temp files.
+// newConcatReadSeekerCache opens every locator through one cache. It is
+// retained for callers/tests that already know the backend; mixed
+// layouts should use newConcatReadSeekerCacheFor.
 func newConcatReadSeekerCache(ctx context.Context, c Cache, locators []string) (*concatReadSeeker, error) {
+	return newConcatReadSeekerCacheFor(ctx, func(string) Cache { return c }, locators)
+}
+
+// newConcatReadSeekerCacheFor opens each locator through the backend
+// that owns it. Multipart objects can legitimately have parts in
+// different caches after a mixed-backend restore (for example uploaded
+// parts still on NVMe and restored parts in S3).
+func newConcatReadSeekerCacheFor(ctx context.Context, cacheFor func(string) Cache, locators []string) (*concatReadSeeker, error) {
 	out := &concatReadSeeker{}
 	for _, loc := range locators {
+		c := cacheFor(loc)
 		info, err := c.Stat(ctx, loc)
 		if err != nil {
 			out.Close()

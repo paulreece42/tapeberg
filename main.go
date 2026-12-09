@@ -350,7 +350,7 @@ func cmdGet(cfg Config, bucket, key string) error {
 			}
 		}
 		for _, p := range parts {
-			rc, err := cfg.cache().Get(context.Background(), p.DiskPath)
+			rc, err := cfg.cacheForLocator(p.DiskPath).Get(context.Background(), p.DiskPath)
 			if err != nil {
 				return err
 			}
@@ -365,7 +365,7 @@ func cmdGet(cfg Config, bucket, key string) error {
 	if obj.StorageClass != "STANDARD" || obj.DiskPath == "" {
 		return fmt.Errorf("InvalidObjectState: object is in storage class %s — run 'tapeberg restore %s' first", obj.StorageClass, restoreArgs(bucket, key))
 	}
-	rc, err := cfg.cache().Get(context.Background(), obj.DiskPath)
+	rc, err := cfg.cacheForLocator(obj.DiskPath).Get(context.Background(), obj.DiskPath)
 	if err != nil {
 		return err
 	}
@@ -385,32 +385,47 @@ func cmdStatus(cfg Config) error {
 	if err := printStatus(db); err != nil {
 		return err
 	}
-	if cfg.uploadCache().Kind() == "file" {
-		uploadDir := cfg.BufferDir
-		if cfg.UploadBufferDir != "" {
-			uploadDir = cfg.UploadBufferDir
+	g, u, r := cfg.cache(), cfg.uploadCache(), cfg.restoreCache()
+	if cacheIdentity(u) == cacheIdentity(g) && cacheIdentity(r) == cacheIdentity(g) {
+		label := "cache"
+		if g.Kind() == "file" {
+			label = "buffer"
 		}
-		restoreDir := cfg.BufferDir
-		if cfg.RestoreBufferDir != "" {
-			restoreDir = cfg.RestoreBufferDir
-		}
-		printBufferUsage("buffer", uploadDir, cfg.BufferMaxPct)
-		if restoreDir != uploadDir {
-			printBufferUsage("restore buffer", restoreDir, 0)
-		}
+		printCacheStatus(label, g, cacheMaxPct(g, cfg.BufferMaxPct))
 		return nil
 	}
-	if t, used, ok := cfg.cache().Usage(); !ok {
-		fmt.Printf("cache: %s (%s backend)\n", cfg.cache().Describe(), cfg.cache().Kind())
-	} else {
-		pct := 0
-		if t > 0 {
-			pct = int(used * 100 / t)
-		}
-		fmt.Printf("cache: %s (%.1f/%.1f GiB, %d%% used", cfg.cache().Describe(), float64(used)/(1<<30), float64(t)/(1<<30), pct)
-		fmt.Println(")")
+	printCacheStatus("upload cache", u, cacheMaxPct(u, cfg.BufferMaxPct))
+	printCacheStatus("restore cache", r, cacheMaxPct(r, cfg.BufferMaxPct))
+	if cacheIdentity(g) != cacheIdentity(u) && cacheIdentity(g) != cacheIdentity(r) {
+		printCacheStatus("cache", g, cacheMaxPct(g, cfg.BufferMaxPct))
 	}
 	return nil
+}
+
+func cacheIdentity(c Cache) string {
+	endpoint := ""
+	if s3, ok := c.(*s3Cache); ok {
+		endpoint = s3.endpoint
+	}
+	return c.Kind() + "\x00" + c.Describe() + "\x00" + c.Workspace() + "\x00" + endpoint
+}
+
+func cacheMaxPct(c Cache, fallback int) int {
+	if bp, ok := c.(*backpressureCache); ok {
+		c = bp.Cache
+	}
+	if fc, ok := c.(*fileCache); ok {
+		return fc.maxPct
+	}
+	return fallback
+}
+
+func printCacheStatus(label string, c Cache, maxPct int) {
+	if c.Kind() == "file" {
+		printBufferUsage(label, c.Workspace(), maxPct)
+		return
+	}
+	fmt.Printf("%s: %s (%s backend)\n", label, c.Describe(), c.Kind())
 }
 
 func printBufferUsage(label, dir string, ceilingPct int) {
@@ -714,27 +729,29 @@ func LoadConfig() (Config, error) {
 		return c, err
 	}
 	c.CacheStore = cache
-	// Directional overrides. For CACHE=file these are the upload and
-	// restore directories; for CACHE=s3 they only relocate the local
-	// transient workspace while the persistent bucket stays shared.
-	if c.UploadBufferDir != "" {
-		uc := c
-		uc.BufferDir = c.UploadBufferDir
-		u, err := newCache(uc)
-		if err != nil {
-			return c, err
-		}
-		c.UploadCacheStore = u
+	// Directional cache backends. UPLOAD_CACHE / RESTORE_CACHE select
+	// file or s3 independently; their *_S3_* and *_BUFFER settings
+	// override the generic CACHE_* values.
+	uc, err := c.withCachePrefix("UPLOAD")
+	if err != nil {
+		return c, err
 	}
-	if c.RestoreBufferDir != "" {
-		rc := c
-		rc.BufferDir = c.RestoreBufferDir
-		r, err := newCache(rc)
-		if err != nil {
-			return c, err
-		}
-		c.RestoreCacheStore = r
+	u, err := newCache(uc)
+	if err != nil {
+		return c, fmt.Errorf("upload cache: %w", err)
 	}
+	c.UploadBufferDir = uc.BufferDir
+	c.UploadCacheStore = u
+	rc, err := c.withCachePrefix("RESTORE")
+	if err != nil {
+		return c, err
+	}
+	r, err := newCache(rc)
+	if err != nil {
+		return c, fmt.Errorf("restore cache: %w", err)
+	}
+	c.RestoreBufferDir = rc.BufferDir
+	c.RestoreCacheStore = r
 	return c, nil
 }
 
@@ -934,7 +951,7 @@ func cmdRm(cfg Config, bucket, key string) error {
 	}
 	for _, f := range files {
 		if f != "" {
-			_ = deleteCacheLogged(context.Background(), cfg.cache(), f, "rm "+key)
+			_ = deleteCacheLogged(context.Background(), cfg.cacheForLocator(f), f, "rm "+key)
 		}
 	}
 	fmt.Printf("%s: deleted (tombstoned; tape bytes reclaimed at repack)\n", key)

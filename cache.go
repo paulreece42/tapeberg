@@ -71,10 +71,10 @@ func (c Config) cache() Cache {
 	return &fileCache{root: c.BufferDir, workspace: c.BufferDir, maxPct: c.BufferMaxPct}
 }
 
-// uploadCache returns the cache used for staged uploads. A directional
-// override falls back to the generic cache. For CACHE=file the override
-// is a directory; for CACHE=s3 it is only the transient workspace (the
-// persistent bucket remains the generic one).
+// uploadCache returns the cache used for staged uploads. UPLOAD_CACHE
+// selects the backend (file or s3) and the UPLOAD_CACHE_* settings
+// override their generic CACHE_* counterparts; unset values fall back to
+// the generic cache.
 func (c Config) uploadCache() Cache {
 	var base Cache
 	switch {
@@ -95,8 +95,9 @@ func (c Config) uploadCache() Cache {
 	return base
 }
 
-// restoreCache returns the cache used for restored/pinned bytes. A
-// directional override falls back to the generic cache.
+// restoreCache returns the cache used for restored/pinned bytes.
+// RESTORE_CACHE selects the backend and RESTORE_CACHE_* overrides the
+// generic CACHE_* settings; unset values fall back to the generic cache.
 func (c Config) restoreCache() Cache {
 	if c.RestoreCacheStore != nil {
 		return c.RestoreCacheStore
@@ -109,6 +110,66 @@ func (c Config) restoreCache() Cache {
 		root = c.RestoreBufferDir
 	}
 	return &fileCache{root: root, workspace: root, maxPct: c.BufferMaxPct}
+}
+
+// withCachePrefix returns a Config whose cache settings are read from
+// <PREFIX>_CACHE, <PREFIX>_BUFFER and <PREFIX>_CACHE_S3_* on top of c.
+// This is how upload_cache/restore_cache independently override the
+// generic cache backend and its S3 credentials.
+func (c Config) withCachePrefix(prefix string) (Config, error) {
+	p := "TAPEBERG_" + strings.ToUpper(strings.Trim(prefix, "_"))
+	if p == "TAPEBERG_" {
+		return c, nil
+	}
+	p += "_"
+	c.CacheKind = envDefault(p+"CACHE", c.CacheKind)
+	c.BufferDir = envDefault(p+"BUFFER", c.BufferDir)
+	c.BufferMaxPct = envIntDefault(p+"BUFFER_MAX_PCT", c.BufferMaxPct)
+	c.CacheS3Endpoint = envDefault(p+"CACHE_S3_ENDPOINT", c.CacheS3Endpoint)
+	c.CacheS3Bucket = envDefault(p+"CACHE_S3_BUCKET", c.CacheS3Bucket)
+	c.CacheS3Prefix = envDefault(p+"CACHE_S3_PREFIX", c.CacheS3Prefix)
+	c.CacheS3Region = envDefault(p+"CACHE_S3_REGION", c.CacheS3Region)
+	c.CacheS3Key = envDefault(p+"CACHE_S3_KEY", c.CacheS3Key)
+	c.CacheS3Secret = envDefault(p+"CACHE_S3_SECRET", c.CacheS3Secret)
+	pathStyle, err := envBool(p+"CACHE_S3_PATH_STYLE", c.CacheS3PathStyle)
+	if err != nil {
+		return c, err
+	}
+	c.CacheS3PathStyle = pathStyle
+	return c, nil
+}
+
+// cacheForLocator returns the configured cache that can read/delete a
+// locator. File locators are absolute paths and any file backend can
+// open them; S3 locators name their bucket, so the matching directional
+// backend must be used when upload and restore live in different
+// buckets (or one is local and the other is S3).
+func (c Config) cacheForLocator(locator string) Cache {
+	if strings.HasPrefix(locator, "s3://") {
+		bucket, _, err := parseS3Locator(locator)
+		var fallback Cache
+		for _, cand := range []Cache{c.restoreCache(), c.uploadCache(), c.cache()} {
+			if cand == nil || cand.Kind() != "s3" {
+				continue
+			}
+			if fallback == nil {
+				fallback = cand
+			}
+			if s3, ok := cand.(*s3Cache); ok && err == nil && s3.bucket == bucket {
+				return cand
+			}
+		}
+		if fallback != nil {
+			return fallback
+		}
+		return c.cache()
+	}
+	for _, cand := range []Cache{c.uploadCache(), c.restoreCache(), c.cache()} {
+		if cand != nil && cand.Kind() == "file" {
+			return cand
+		}
+	}
+	return c.cache()
 }
 
 // backpressureCache wraps an upload cache so a full buffer waits for

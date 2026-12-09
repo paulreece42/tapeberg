@@ -13,9 +13,20 @@ func loadCacheTestConfig(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{
 		"TAPEBERG_CACHE", "TAPEBERG_UPLOAD_BUFFER", "TAPEBERG_RESTORE_BUFFER",
+		"TAPEBERG_UPLOAD_CACHE", "TAPEBERG_RESTORE_CACHE",
+		"TAPEBERG_UPLOAD_BUFFER_MAX_PCT", "TAPEBERG_RESTORE_BUFFER_MAX_PCT",
 		"TAPEBERG_CACHE_S3_ENDPOINT", "TAPEBERG_CACHE_S3_BUCKET",
 		"TAPEBERG_CACHE_S3_PREFIX", "TAPEBERG_CACHE_S3_REGION",
 		"TAPEBERG_CACHE_S3_KEY", "TAPEBERG_CACHE_S3_SECRET",
+		"TAPEBERG_CACHE_S3_PATH_STYLE",
+		"TAPEBERG_UPLOAD_CACHE_S3_ENDPOINT", "TAPEBERG_UPLOAD_CACHE_S3_BUCKET",
+		"TAPEBERG_UPLOAD_CACHE_S3_PREFIX", "TAPEBERG_UPLOAD_CACHE_S3_REGION",
+		"TAPEBERG_UPLOAD_CACHE_S3_KEY", "TAPEBERG_UPLOAD_CACHE_S3_SECRET",
+		"TAPEBERG_UPLOAD_CACHE_S3_PATH_STYLE",
+		"TAPEBERG_RESTORE_CACHE_S3_ENDPOINT", "TAPEBERG_RESTORE_CACHE_S3_BUCKET",
+		"TAPEBERG_RESTORE_CACHE_S3_PREFIX", "TAPEBERG_RESTORE_CACHE_S3_REGION",
+		"TAPEBERG_RESTORE_CACHE_S3_KEY", "TAPEBERG_RESTORE_CACHE_S3_SECRET",
+		"TAPEBERG_RESTORE_CACHE_S3_PATH_STYLE",
 		"TAPEBERG_UPLOAD_BACKPRESSURE",
 	} {
 		t.Setenv(k, "")
@@ -51,7 +62,45 @@ func TestLoadConfigDirectionalBuffers(t *testing.T) {
 	}
 }
 
-func TestLoadConfigDirectionalBuffersDefaultToGeneric(t *testing.T) {
+func TestLoadConfigDirectionalBackends(t *testing.T) {
+	loadCacheTestConfig(t)
+	generic := t.TempDir()
+	upload := t.TempDir()
+	restoreWorkspace := t.TempDir()
+	t.Setenv("TAPEBERG_CACHE", "file")
+	t.Setenv("TAPEBERG_BUFFER", generic)
+	t.Setenv("TAPEBERG_UPLOAD_CACHE", "file")
+	t.Setenv("TAPEBERG_UPLOAD_BUFFER", upload)
+	t.Setenv("TAPEBERG_RESTORE_CACHE", "s3")
+	t.Setenv("TAPEBERG_RESTORE_BUFFER", restoreWorkspace)
+	t.Setenv("TAPEBERG_RESTORE_CACHE_S3_ENDPOINT", "http://127.0.0.1:3900")
+	t.Setenv("TAPEBERG_RESTORE_CACHE_S3_BUCKET", "restore-bucket")
+	t.Setenv("TAPEBERG_RESTORE_CACHE_S3_PREFIX", "restore-prefix")
+	t.Setenv("TAPEBERG_RESTORE_CACHE_S3_KEY", "restore-key")
+	t.Setenv("TAPEBERG_RESTORE_CACHE_S3_SECRET", "restore-secret")
+
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.cache().Kind() != "file" || cfg.cache().Describe() != generic {
+		t.Fatalf("generic cache = %s %q, want file %q", cfg.cache().Kind(), cfg.cache().Describe(), generic)
+	}
+	if cfg.uploadCache().Kind() != "file" || cfg.uploadCache().Describe() != upload {
+		t.Fatalf("upload cache = %s %q, want file %q", cfg.uploadCache().Kind(), cfg.uploadCache().Describe(), upload)
+	}
+	if cfg.restoreCache().Kind() != "s3" {
+		t.Fatalf("restore cache kind = %q, want s3", cfg.restoreCache().Kind())
+	}
+	if got := cfg.restoreCache().Describe(); got != "s3://restore-bucket/restore-prefix/" {
+		t.Fatalf("restore cache = %q", got)
+	}
+	if got := cfg.restoreCache().Workspace(); got != restoreWorkspace {
+		t.Fatalf("restore workspace = %q, want %q", got, restoreWorkspace)
+	}
+}
+
+func TestLoadConfigDirectionalBackendsDefaultToGeneric(t *testing.T) {
 	loadCacheTestConfig(t)
 	generic := t.TempDir()
 	t.Setenv("TAPEBERG_BUFFER", generic)
@@ -65,6 +114,87 @@ func TestLoadConfigDirectionalBuffersDefaultToGeneric(t *testing.T) {
 	}
 	if got := cfg.restoreCache().Describe(); got != generic {
 		t.Fatalf("restore cache = %q, want generic %q", got, generic)
+	}
+}
+
+func TestLoadConfigRestoreS3UploadFallsBackToGenericFile(t *testing.T) {
+	loadCacheTestConfig(t)
+	generic := t.TempDir()
+	t.Setenv("TAPEBERG_CACHE", "file")
+	t.Setenv("TAPEBERG_BUFFER", generic)
+	t.Setenv("TAPEBERG_RESTORE_CACHE", "s3")
+	t.Setenv("TAPEBERG_RESTORE_CACHE_S3_ENDPOINT", "http://127.0.0.1:3900")
+	t.Setenv("TAPEBERG_RESTORE_CACHE_S3_BUCKET", "restore-bucket")
+
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if got := cfg.uploadCache().Kind(); got != "file" {
+		t.Fatalf("upload cache kind = %q, want file", got)
+	}
+	if got := cfg.uploadCache().Describe(); got != generic {
+		t.Fatalf("upload cache = %q, want generic %q", got, generic)
+	}
+	if got := cfg.restoreCache().Kind(); got != "s3" {
+		t.Fatalf("restore cache kind = %q, want s3", got)
+	}
+}
+
+func TestCacheForLocatorMixedBackends(t *testing.T) {
+	generic := &fileCache{root: "/generic"}
+	upload := &fileCache{root: "/nvme"}
+	restore := &s3Cache{bucket: "restore-bucket", prefix: "restore/"}
+	cfg := Config{CacheStore: generic, UploadCacheStore: upload, RestoreCacheStore: restore}
+
+	if got := cfg.cacheForLocator("/nvme/obj-1"); got != upload {
+		t.Fatalf("file locator cache = %T %q, want upload file cache", got, got.Describe())
+	}
+	if got := cfg.cacheForLocator("s3://restore-bucket/restore/obj-2"); got != restore {
+		t.Fatalf("s3 locator cache = %T %q, want restore s3 cache", got, got.Describe())
+	}
+
+	// The reverse layout also routes by locator: S3 uploads and a local
+	// restore directory.
+	uploadS3 := &s3Cache{bucket: "upload-bucket", prefix: "up/"}
+	restoreFile := &fileCache{root: "/hdd"}
+	cfg = Config{CacheStore: uploadS3, UploadCacheStore: uploadS3, RestoreCacheStore: restoreFile}
+	if got := cfg.cacheForLocator("s3://upload-bucket/up/obj-3"); got != uploadS3 {
+		t.Fatalf("s3 locator cache = %T, want upload s3 cache", got)
+	}
+	if got := cfg.cacheForLocator("/hdd/restore-4"); got != restoreFile {
+		t.Fatalf("file locator cache = %T, want restore file cache", got)
+	}
+}
+
+func TestLoadConfigUploadFileOverridesGenericS3(t *testing.T) {
+	loadCacheTestConfig(t)
+	upload := t.TempDir()
+	t.Setenv("TAPEBERG_CACHE", "s3")
+	t.Setenv("TAPEBERG_BUFFER", t.TempDir())
+	t.Setenv("TAPEBERG_CACHE_S3_ENDPOINT", "http://127.0.0.1:3900")
+	t.Setenv("TAPEBERG_CACHE_S3_BUCKET", "generic-bucket")
+	t.Setenv("TAPEBERG_CACHE_S3_PREFIX", "generic/")
+	t.Setenv("TAPEBERG_CACHE_S3_KEY", "generic-key")
+	t.Setenv("TAPEBERG_CACHE_S3_SECRET", "generic-secret")
+	t.Setenv("TAPEBERG_UPLOAD_CACHE", "file")
+	t.Setenv("TAPEBERG_UPLOAD_BUFFER", upload)
+
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if got := cfg.uploadCache().Kind(); got != "file" {
+		t.Fatalf("upload cache kind = %q, want file", got)
+	}
+	if got := cfg.uploadCache().Describe(); got != upload {
+		t.Fatalf("upload cache = %q, want %q", got, upload)
+	}
+	if got := cfg.restoreCache().Kind(); got != "s3" {
+		t.Fatalf("restore cache kind = %q, want s3", got)
+	}
+	if got := cfg.restoreCache().Describe(); got != "s3://generic-bucket/generic/" {
+		t.Fatalf("restore cache = %q", got)
 	}
 }
 

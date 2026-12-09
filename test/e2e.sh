@@ -287,7 +287,15 @@ grep -E '^  [A-Z0-9]+ +(default|vtl) +' "$WORK/status-out" >/dev/null \
   || fail "status tape fill should show each tape's pool (issue #116): $(grep -A3 'tape fill' "$WORK/status-out")"
 grep -E '^  [A-Z0-9]+ +vtl ' "$WORK/status-out" >/dev/null \
   || fail "status tape fill should name the vtl pool for this rig's tapes (issue #116)"
-echo "status: tape fill lines carry the owning pool"
+# Per-pool aggregate line (issue #117): written/capacity, live/dead, free.
+grep -E '^pools:$' "$WORK/status-out" >/dev/null \
+  || fail "status should have a pools section (issue #117): $(cat "$WORK/status-out")"
+grep -E '^  vtl +[0-9]+ tape\(s\) +[0-9.]+ [kMGT]?B written / [0-9.]+ [kMGT]?B capacity +[0-9.]+ [kMGT]?B live +[0-9.]+ [kMGT]?B dead( \([0-9]+%\))? +[0-9.]+ [kMGT]?B free$' "$WORK/status-out" >/dev/null \
+  || fail "pools section should show per-pool written/capacity/live/dead/free (issue #117): $(sed -n '/^pools:/,+3p' "$WORK/status-out")"
+# A tape that has written bytes and lost some to deletes reports dead %.
+DEADLINES=$(grep -cE '^  [A-Z0-9]+ +(default|vtl) .* bytes, [0-9]+ files(, [0-9]+% dead)?$' "$WORK/status-out")
+[ "$DEADLINES" -gt 0 ] || fail "tape fill lines malformed (issue #117): $(sed -n '/^tape fill:/,+3p' "$WORK/status-out")"
+echo "status: tape fill lines carry the owning pool; per-pool capacity lines aggregate written/live/dead/free"
 
 say "rm: soft delete from the CLI"
 head -c 1048576 /dev/urandom > "$WORK/rm-test"

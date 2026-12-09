@@ -669,6 +669,110 @@ func cmdTape(cfg Config, args []string) error {
 	}
 }
 
+// ---- configuration ----
+
+// Config is the validated environment configuration (see main.go).
+type Config struct {
+	DBURL     string
+	Drive     string
+	BufferDir string
+	// UploadBufferDir/RestoreBufferDir override BufferDir for the two
+	// cache roles. Empty means "use BufferDir". For CACHE=s3 they only
+	// relocate the transient workspace; persistent bytes stay in the
+	// configured bucket.
+	UploadBufferDir  string
+	RestoreBufferDir string
+	ChangerMode      string
+	ChangerDev       string
+	AckDir           string
+	Pool             string // tape pool this rig draws from (isolation)
+	// Schema is the Postgres schema holding the catalog (TAPEBERG_SCHEMA,
+	// default public). Used by backup-catalog's pg_dump -n; keep it in
+	// sync with the search_path the rest of the binary uses.
+	Schema string
+	Auth   string // auth backend: builtin (default), ldap/ad later
+	// CacheKind selects the staging/restore backend: file (default) or s3.
+	CacheKind string
+	// S3-compatible cache backend settings (used when CacheKind=s3).
+	CacheS3Endpoint  string
+	CacheS3Bucket    string
+	CacheS3Prefix    string
+	CacheS3Region    string
+	CacheS3Key       string
+	CacheS3Secret    string
+	CacheS3PathStyle bool
+	// CacheStore is the constructed backend. Config values built
+	// directly may leave it nil; cache() then falls back to file.
+	CacheStore Cache
+	// UploadCacheStore/RestoreCacheStore are optional directional
+	// backends built by LoadConfig. Nil means "use CacheStore".
+	UploadCacheStore  Cache
+	RestoreCacheStore Cache
+	// UploadBackpressure makes uploads wait at the buffer ceiling for
+	// the worker instead of failing immediately with ErrBufferFull.
+	// Default false preserves the fail-fast 507 behavior.
+	UploadBackpressure bool
+	// Billing enables hourly per-user/per-bucket usage rollups for
+	// external billing. It defaults to true; false skips all usage
+	// writes in the S3 endpoint and worker (existing rollups stay
+	// readable with `tapeberg usage`).
+	Billing bool
+	// BillingFlushSeconds is how long the S3 process aggregates request
+	// counters in memory before flushing a batch to the catalog. A
+	// graceful shutdown flushes immediately; SIGKILL can lose the
+	// current interval.
+	BillingFlushSeconds int
+	// RepackThreshold is the dead-bytes percentage that makes the
+	// worker rewrite a tape (CTA-style repack). 0 disables.
+	RepackThreshold int
+	// TapeFullFloorPct: a tape with less than this percent of FREE
+	// capacity counts as "full enough" and pickTape skips it for new
+	// writes (unless nothing else fits — the floor is lifted rather
+	// than stalling). Tops off near-full tapes cost a manual-changer
+	// human a swap for the last dribble, and written_bytes drifts a
+	// few percent from real media (issue #58). 0 disables the floor.
+	TapeFullFloorPct int
+	// BufferMaxPct: refuse uploads once the staging filesystem is this
+	// many percent full (issue #66) — 507 InsufficientStorage on the
+	// headers, so clients back off instead of filling the disk while
+	// the worker waits on a tape. 0 disables the ceiling.
+	BufferMaxPct int
+	// StaleJobMinutes: in-flight jobs (archive 'assigned', retrieve
+	// 'restoring') whose assigned_at is older than this are reaped back
+	// to 'pending' at worker startup — a dead worker's rows would only
+	// ever be recovered by manual SQL (issue #33). The startup holds the
+	// exclusive buffer lock, so reaped rows can only be ours or (on a
+	// future shared catalog) a long-dead remote node's. Defaults to 30;
+	// 0 reaps any in-flight row (single-worker purists).
+	StaleJobMinutes int
+	// UploadTTLDays is how long an open multipart upload may sit
+	// un-completed and un-aborted before the worker janitor
+	// tombstones it (S3 lifecycle "AbortIncompleteMultipartUpload").
+	// Default 7. 0 disables the sweep.
+	UploadTTLDays int
+	// TapeFlushFiles/TapeFlushBytes are the CTA-style batching limits for
+	// normal tape archives: write immediate filemarks, then issue one
+	// synchronous MTWEOF 0 barrier after this many files or bytes (whichever
+	// comes first), and only then finalize catalog/cache state. Defaults
+	// match CTA (200 files / 32 GB). A value of 1 restores per-file sync
+	// flushing; the worker always flushes at end of queue and tape changes.
+	TapeFlushFiles int
+	TapeFlushBytes int64
+	// Part size policy (multipart). Min applies to every part except
+	// the final one, enforced S3-style at CompleteMultipartUpload; max
+	// is enforced per UploadPart. On tape rigs raise the minimum —
+	// small parts shoe-shine the drive and litter the catalog.
+	PartMinBytes int64
+	PartMaxBytes int64
+	// Drives are all tape drives available to this rig, in DTE order
+	// (TAPEBERG_DRIVES). RAIT shard stripes write/read in parallel
+	// across them; the first entry is the single-drive path's drive.
+	Drives   []string
+	S3Listen string
+	S3Key    string
+	S3Secret string
+}
+
 // LoadConfig reads and validates the environment configuration.
 func LoadConfig() (Config, error) {
 	c := Config{

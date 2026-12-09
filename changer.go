@@ -162,9 +162,21 @@ func (r *RobotChanger) loadedBarcodeIn(dte int) (string, error) {
 
 // LoadInto loads barcode into a specific data transfer element, so
 // several shard tapes can sit in the library at once (RAIT stripes).
+// Idempotent per DTE: a tape already in place stays put (no
+// unload/reload churn between batches reusing the same tape), and a
+// DTE holding a different tape has just that tape evicted first —
+// callers never manage DTE occupancy themselves.
 func (r *RobotChanger) LoadInto(barcode string, dte int) error {
-	if cur, err := r.loadedBarcodeIn(dte); err == nil && cur == barcode {
+	cur, err := r.loadedBarcodeIn(dte)
+	if err == nil && cur == barcode {
 		return nil // already there
+	}
+	if err == nil && cur != "" {
+		// A drive holds one cartridge: evict the current occupant of
+		// this DTE (and only this one) or the load fails.
+		if uerr := r.UnloadDTE(dte); uerr != nil {
+			return uerr
+		}
 	}
 	slot, err := r.slotFor(barcode)
 	if err != nil {

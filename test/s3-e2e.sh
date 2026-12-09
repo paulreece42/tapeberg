@@ -861,6 +861,43 @@ $AWS s3api get-object --bucket vtl --key s3e2e-ec-single "$WORK/ec-single-out" >
 cmp "$WORK/ec-src2" "$WORK/ec-single-out" || fail "single-drive EC round-trip bytes differ"
 echo "single-drive EC: 3 distinct tapes, restore verifies every shard's sha"
 
+say "RAIT 2+2 on three drives: shards cycle through DTEs without per-batch unloads (issue #106)"
+# Four shards, three drives: the fourth shard must cycle into a DTE that
+# already holds a different tape. With occupancy managed per DTE that is
+# ONE eviction; the old code unloaded the whole batch after every round
+# and reloaded tapes it had just ejected.
+"$BIN" pool set vtl --ec-k 2 --ec-m 2 || fail "pool set 2+2 failed"
+dd if=/dev/urandom of="$WORK/ec22-src" bs=1M count=12 status=none
+$AWS s3api put-object --bucket vtl --key s3e2e-ec22 --body "$WORK/ec22-src" >/dev/null || fail "put 2+2 object failed"
+REAL_MTX=$(command -v mtx)
+mkdir -p "$WORK/bin"
+cat > "$WORK/bin/mtx" <<'EOF'
+#!/bin/sh
+echo "$*" >> "$MTX_LOG"
+exec "$REAL_MTX" "$@"
+EOF
+chmod +x "$WORK/bin/mtx"
+export MTX_LOG="$WORK/mtx-ec22.log" REAL_MTX
+: > "$MTX_LOG"
+PATH="$WORK/bin:$PATH" "$BIN" worker > "$WORK/ec22.log" 2>&1 || fail "worker failed striping the 2+2 object"
+grep -q "RAIT 2+2" "$WORK/ec22.log" || fail "worker did not RAIT-stripe 2+2: $(tail -2 "$WORK/ec22.log")"
+NTAPES=$($PSQL -c "SELECT count(DISTINCT tf.tape_id) FROM tape_files tf JOIN objects o ON o.id=tf.object_id WHERE o.key='s3e2e-ec22'")
+[ "$NTAPES" = 4 ] || fail "2+2 shards must sit on 4 distinct tapes, got $NTAPES"
+[ "$($PSQL -c "SELECT count(*) FROM object_shards os JOIN objects o ON o.id=os.object_id WHERE o.key='s3e2e-ec22'")" = 4 ] || fail "expected 4 shard verifiers"
+UNLOADS=$(grep -c ' unload' "$MTX_LOG" || true)
+[ "$UNLOADS" = 4 ] || fail "2+2 stripe did $UNLOADS unloads, want exactly 4 (1 DTE eviction for the cycling shard + 3 end-of-pass releases) — per-batch unload churn is back (issue #106)"
+# The pass must leave no tape in a drive: releases happen on success too.
+for d in 0 1 2; do
+  mtx -f "$CHANGER_DEV" status | grep -q "Data Transfer Element $d:Empty" \
+    || fail "DTE $d still holds a tape after the 2+2 pass — the end-of-pass release leaked (issue #106)"
+done
+$AWS s3api restore-object --bucket vtl --key s3e2e-ec22 --restore-request Days=1 || fail "restore of 2+2 object failed"
+"$BIN" worker >/dev/null || fail "worker failed restoring the 2+2 object"
+$AWS s3api get-object --bucket vtl --key s3e2e-ec22 "$WORK/ec22-out" >/dev/null || fail "get of 2+2 object failed"
+cmp "$WORK/ec22-src" "$WORK/ec22-out" || fail "2+2 round-trip bytes differ"
+"$BIN" pool set vtl --ec-k 2 --ec-m 1 >/dev/null || fail "reset the pool's EC policy to 2+1"
+echo "RAIT 2+2: 4 shards cycled over 3 drives in $UNLOADS unloads, drives released, restore byte-identical"
+
 say "no tape fits: archives wait for media instead of failing (issue #40)"
 # Inflate EVERY tape past capacity: pickTape has no eligible target.
 # Archives must WAIT (request stays pending, worker exits 0) — the old

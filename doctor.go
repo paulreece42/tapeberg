@@ -53,7 +53,7 @@ func cmdDoctor(cfg Config, args []string) error {
 		{"upload cache", cfg.uploadCache()},
 		{"restore cache", cfg.restoreCache()},
 	} {
-		key := fmt.Sprintf("%s|%s|%s", cc.cache.Kind(), cc.cache.Describe(), cc.cache.Workspace())
+		key := cacheIdentity(cc.cache)
 		if seenCaches[key] {
 			continue
 		}

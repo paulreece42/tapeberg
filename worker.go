@@ -256,7 +256,7 @@ func uploadSweep(db *sql.DB, cfg Config) error {
 			return err
 		}
 		for _, p := range paths {
-			_ = deleteCacheLogged(context.Background(), cfg.cache(), p, "abandoned multipart upload")
+			_ = deleteCacheLogged(context.Background(), cfg.cacheForLocator(p), p, "abandoned multipart upload")
 		}
 		logf(slog.LevelWarn, "worker: abandoned multipart upload %q expired after %d day(s) — tombstoned", key, cfg.UploadTTLDays)
 	}
@@ -385,7 +385,7 @@ func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, sess *tapeW
 		logf(slog.LevelInfo, "worker: archiving %s (%d bytes) on tape %s", archiveLogLabel(req), req.Size, tape.Barcode)
 		var physical int64
 		var werr error
-		src, cerr := cfg.cache().Get(context.Background(), req.DiskPath)
+		src, cerr := cfg.cacheForLocator(req.DiskPath).Get(context.Background(), req.DiskPath)
 		if cerr != nil {
 			logf(slog.LevelError, "worker: cache read %s FAILED (%s): %v", req.Key, req.DiskPath, cerr)
 			werr = cerr
@@ -544,10 +544,10 @@ func finalizeArchive(db *sql.DB, cfg Config, p pendingArchive) error {
 	}
 	if superseded {
 		logf(slog.LevelWarn, "worker: %s part %d superseded mid-write (re-uploaded) — its tape copy becomes dead space", req.Key, req.PartNumber)
-		_ = deleteCacheLogged(context.Background(), cfg.cache(), req.DiskPath, "superseded archive "+req.Key)
+		_ = deleteCacheLogged(context.Background(), cfg.cacheForLocator(req.DiskPath), req.DiskPath, "superseded archive "+req.Key)
 		return nil
 	}
-	_ = deleteCacheLogged(context.Background(), cfg.cache(), req.DiskPath, "archived "+req.Key)
+	_ = deleteCacheLogged(context.Background(), cfg.cacheForLocator(req.DiskPath), req.DiskPath, "archived "+req.Key)
 	mp, _ := isMultipart(db, req.ObjectID)
 	if mp {
 		logf(slog.LevelInfo, "worker: %s part %d → %s (archive_id %d)", req.Key, req.PartNumber, p.tape.Barcode, archiveID)
@@ -746,7 +746,7 @@ func restoreOne(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) error {
 		return err
 	}
 	if old != "" && old != dst {
-		_ = deleteCacheLogged(context.Background(), cfg.restoreCache(), old, "replaced restored object")
+		_ = deleteCacheLogged(context.Background(), cfg.cacheForLocator(old), old, "replaced restored object")
 	}
 	if err := restoreComplete(db, req.ID, time.Now().AddDate(0, 0, req.PinDays), req.ObjectSize, cfg.Billing); err != nil {
 		return err
@@ -798,7 +798,7 @@ func restoreOneEC(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq, ec *ECCo
 		return err
 	}
 	if old != "" && old != locator {
-		_ = deleteCacheLogged(context.Background(), cfg.restoreCache(), old, "replaced restored object")
+		_ = deleteCacheLogged(context.Background(), cfg.cacheForLocator(old), old, "replaced restored object")
 	}
 	if err := restoreComplete(db, req.ID, time.Now().AddDate(0, 0, req.PinDays), req.ObjectSize, cfg.Billing); err != nil {
 		return err
@@ -849,7 +849,7 @@ func restoreMultipart(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) erro
 		p := &parts[i]
 		// A part may already be in the cache (still buffered or pinned).
 		if p.DiskPath != "" {
-			info, err := cfg.cache().Stat(context.Background(), p.DiskPath)
+			info, err := cfg.cacheForLocator(p.DiskPath).Stat(context.Background(), p.DiskPath)
 			if err != nil {
 				logf(slog.LevelWarn, "worker: restore %s part %d: cache stat failed: %v — reading from tape", req.Key, p.Number, err)
 			} else if info.Exists {
@@ -904,7 +904,7 @@ func restoreMultipart(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) erro
 			return err
 		}
 		if p.DiskPath != "" && p.DiskPath != locator {
-			_ = deleteCacheLogged(context.Background(), cfg.restoreCache(), p.DiskPath, "replaced restored part")
+			_ = deleteCacheLogged(context.Background(), cfg.cacheForLocator(p.DiskPath), p.DiskPath, "replaced restored part")
 		}
 	}
 	if err := objectToStandardMultipart(db, req.ObjectID); err != nil {
@@ -932,7 +932,7 @@ func expirySweep(db *sql.DB, cfg Config, pool string) error {
 	}
 	for _, e := range rows {
 		if e.DiskPath != "" {
-			if err := cfg.restoreCache().Delete(context.Background(), e.DiskPath); err != nil {
+			if err := cfg.cacheForLocator(e.DiskPath).Delete(context.Background(), e.DiskPath); err != nil {
 				return err
 			}
 		}
@@ -942,7 +942,7 @@ func expirySweep(db *sql.DB, cfg Config, pool string) error {
 			return err
 		}
 		for _, p := range paths {
-			if err := cfg.restoreCache().Delete(context.Background(), p); err != nil {
+			if err := cfg.cacheForLocator(p).Delete(context.Background(), p); err != nil {
 				return err
 			}
 		}
@@ -1108,7 +1108,7 @@ func ecDrives(cfg Config) []string {
 // completes, so pickShardTarget's sibling exclusion stays honest.
 func ecArchive(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, ec *ECConfig) error {
 	logf(slog.LevelInfo, "worker: RAIT archiving %s (%d bytes) as %d+%d", archiveLogLabel(req), req.Size, ec.K, ec.M)
-	srcPath, cleanup, err := cfg.cache().LocalPath(context.Background(), req.DiskPath)
+	srcPath, cleanup, err := cfg.cacheForLocator(req.DiskPath).LocalPath(context.Background(), req.DiskPath)
 	if err != nil {
 		return failArchive(db, req.ID, "ec source: "+err.Error())
 	}
@@ -1286,7 +1286,7 @@ func ecArchive(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, ec *ECConfig
 			return err
 		}
 	}
-	_ = deleteCacheLogged(context.Background(), cfg.cache(), req.DiskPath, "EC archive "+req.Key)
+	_ = deleteCacheLogged(context.Background(), cfg.cacheForLocator(req.DiskPath), req.DiskPath, "EC archive "+req.Key)
 	tapes := make([]string, 0, len(shards))
 	for i, t := range targets {
 		if i == 0 || t.Barcode != targets[i-1].Barcode {
@@ -1421,7 +1421,7 @@ func restoreMultipartEC(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq, ec
 	for _, p := range parts {
 		// A part may already be in the cache (still buffered or pinned).
 		if p.DiskPath != "" {
-			info, err := cfg.cache().Stat(context.Background(), p.DiskPath)
+			info, err := cfg.cacheForLocator(p.DiskPath).Stat(context.Background(), p.DiskPath)
 			if err != nil {
 				logf(slog.LevelWarn, "worker: restore %s part %d: cache stat failed: %v — reading from tape", req.Key, p.Number, err)
 			} else if info.Exists {
@@ -1451,7 +1451,7 @@ func restoreMultipartEC(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq, ec
 			return err
 		}
 		if p.DiskPath != "" && p.DiskPath != locator {
-			_ = deleteCacheLogged(context.Background(), cfg.restoreCache(), p.DiskPath, "replaced EC-restored part")
+			_ = deleteCacheLogged(context.Background(), cfg.cacheForLocator(p.DiskPath), p.DiskPath, "replaced EC-restored part")
 		}
 	}
 	if err := objectToStandardMultipart(db, req.ObjectID); err != nil {

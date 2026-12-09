@@ -45,8 +45,10 @@ live in the catalog — see [model.md](model.md).
 | `DRIVE` | — **required** | Non-rewinding tape device used for every single-stream read/write. Robot mode: must be the library's **DTE 0** drive. Required by *every* command (even `s3` and `user`), so set it on endpoint-only nodes too. Use the stable `/dev/tape/by-id/scsi-<serial>-nst` name, not `/dev/nstN` (see *Stable device names* below). |
 | `DRIVES` | unset (= `DRIVE` only) | All of the library's drives, comma-separated, **in DTE order**. Used for parallel RAIT shard writes; the first entry should equal `DRIVE`. |
 | `BUFFER` | — | Generic local staging directory for `CACHE=file` (required). For `CACHE=s3` it is only the transient workspace for EC/repack/catalog backups and defaults to `$TMPDIR/tapeberg-cache`; persistent cache bytes live in the bucket. It is the fallback for both `UPLOAD_BUFFER` and `RESTORE_BUFFER`. |
-| `UPLOAD_BUFFER` | `BUFFER` | Upload-side cache directory. For `CACHE=file`, staged uploads and multipart parts go here. For `CACHE=s3`, it only relocates the upload workspace; persistent bytes stay in the configured bucket. |
-| `RESTORE_BUFFER` | `BUFFER` | Restore-side cache directory. For `CACHE=file`, restored/pinned objects and multipart parts go here. For `CACHE=s3`, it only relocates the restore workspace; persistent bytes stay in the configured bucket. |
+| `UPLOAD_CACHE` | `CACHE` | Upload-side cache backend: `file` or `s3`. Overrides `CACHE` for uploads only. |
+| `RESTORE_CACHE` | `CACHE` | Restore-side cache backend: `file` or `s3`. Overrides `CACHE` for restored/pinned bytes only. |
+| `UPLOAD_BUFFER` | `BUFFER` | Upload-side directory. For an upload backend of `file`, this is the cache root; for `s3`, it is only the transient workspace. |
+| `RESTORE_BUFFER` | `BUFFER` | Restore-side directory. For a restore backend of `file`, this is the cache root; for `s3`, it is only the transient workspace. |
 | `CHANGER` | `robot` | `robot` (autochanger via `mtx`) or `manual` (a human loads tapes when pinged, then runs `tapeberg ack`). |
 | `CHANGER_DEV` | auto-discovered | Robot mode: the changer for `mtx -f`. Unset = the first `mediumx` device `lsscsi -g` lists — fine with one library, ambiguous with two. Set it to the changer's `/dev/tape/by-id/…-changer` name. **Not** `/dev/schN`: `mtx` fails on it (`READ ELEMENT STATUS Command Failed`). |
 | `ACK_DIR` | `/run/tapeberg` | Manual mode: where the worker writes its prompt and `tapeberg ack` writes the acknowledgement. |
@@ -54,27 +56,36 @@ live in the catalog — see [model.md](model.md).
 
 ## Cache backend
 
-`CACHE` selects where staged uploads and restored/pinned objects live by
-default. `UPLOAD_BUFFER` and `RESTORE_BUFFER` override that choice for the
-two directions independently; either one falls back to `BUFFER` when
-unset. This lets a node stage uploads on fast NVMe while restoring onto
-a larger, slower filesystem:
+`CACHE` selects the default cache backend. `UPLOAD_CACHE` and
+`RESTORE_CACHE` override it independently, so uploads can stage on fast
+NVMe while restores/pins use an S3 bucket:
 
 ```ini
 cache           = file
 buffer          = /var/lib/tapeberg   # generic fallback + worker lock
-upload_buffer   = /nvme/tapeberg      # uploads/multipart parts
-restore_buffer  = /hdd/tapeberg       # restored/pinned bytes
+upload_buffer   = /nvme/tapeberg      # upload cache root (optional)
+
+restore_cache   = s3
+restore_buffer  = /var/lib/tapeberg/restore-work  # transient workspace
+restore_cache_s3_endpoint = http://127.0.0.1:3900
+restore_cache_s3_bucket   = tapeberg-restore
+restore_cache_s3_key      = ...
+restore_cache_s3_secret   = ...
 ```
 
-The worker lock and generic transient workspace stay under `BUFFER`.
-For `CACHE=s3`, the persistent bucket remains shared; the directional
-buffer settings only relocate local transient workspaces. Separate
-upload/restore buckets are not currently configurable.
+Each direction has its own full set of cache settings: `UPLOAD_CACHE`,
+`UPLOAD_BUFFER`, `UPLOAD_CACHE_S3_ENDPOINT`, `UPLOAD_CACHE_S3_BUCKET`,
+`UPLOAD_CACHE_S3_PREFIX`, `UPLOAD_CACHE_S3_REGION`, `UPLOAD_CACHE_S3_KEY`,
+`UPLOAD_CACHE_S3_SECRET`, and `UPLOAD_CACHE_S3_PATH_STYLE`; the
+`RESTORE_`-prefixed equivalents work the same way. Any setting that is
+not overridden falls back to the generic `CACHE` / `BUFFER` /
+`CACHE_S3_*` value. The worker lock and generic transient workspace stay
+under `BUFFER`.
+
 Every `CACHE*` key works in the conf file as well as the environment:
 `cache_s3_endpoint = http://...` is equivalent to
 `TAPEBERG_CACHE_S3_ENDPOINT=http://...` (environment wins if both are set).
-The directional `UPLOAD_BUFFER` / `RESTORE_BUFFER` and
+The directional `UPLOAD_CACHE_*` / `RESTORE_CACHE_*` and
 `UPLOAD_BACKPRESSURE` keys work the same way.
 
 | Key | Default | Meaning |

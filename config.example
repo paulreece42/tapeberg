@@ -54,11 +54,17 @@ changer = manual
 # worker lock, so workers sharing a buffer run one at a time.
 buffer = /var/lib/tapeberg
 
-# Optional directional overrides. Uploads can stage on fast NVMe while
-# restores/pins use a larger filesystem. Either unset value falls back
-# to buffer.
+# Optional directional overrides. UPLOAD_CACHE / RESTORE_CACHE select
+# the backend (file or s3) independently; every CACHE_S3_* setting has
+# an UPLOAD_CACHE_S3_* / RESTORE_CACHE_S3_* form.
+#upload_cache = file
 #upload_buffer = /nvme/tapeberg
-#restore_buffer = /hdd/tapeberg
+#restore_cache = s3
+#restore_buffer = /var/lib/tapeberg/restore-work
+#restore_cache_s3_endpoint = http://127.0.0.1:3900
+#restore_cache_s3_bucket = tapeberg-restore
+#restore_cache_s3_key = ...
+#restore_cache_s3_secret = ...
 
 # S3 cache settings (cache=s3). The bucket must already exist.
 #cache_s3_endpoint = http://127.0.0.1:3900

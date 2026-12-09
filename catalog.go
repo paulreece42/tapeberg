@@ -1445,21 +1445,26 @@ func printStatus(db *sql.DB) error {
 		return err
 	}
 	fmt.Println("tape fill:")
+	// Pool first, right after the barcode: a tape's pool decides which
+	// worker may load it, and two pools can hold same-purpose barcodes —
+	// so a fill line without the pool is ambiguous (issue #116).
 	rows, err := db.Query(`
-		SELECT t.barcode, t.state, t.written_bytes, t.capacity_bytes, count(tf.id)
-		FROM tapes t LEFT JOIN tape_files tf ON tf.tape_id = t.id
-		GROUP BY t.id ORDER BY t.barcode`)
+		SELECT t.barcode, p.name, t.state, t.written_bytes, t.capacity_bytes, count(tf.id)
+		FROM tapes t
+		JOIN tape_pools p ON p.id = t.pool_id
+		LEFT JOIN tape_files tf ON tf.tape_id = t.id
+		GROUP BY t.id, p.name ORDER BY p.name, t.barcode`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var bc, st string
+		var bc, pool, st string
 		var wb, cb, files int64
-		if err := rows.Scan(&bc, &st, &wb, &cb, &files); err != nil {
+		if err := rows.Scan(&bc, &pool, &st, &wb, &cb, &files); err != nil {
 			return err
 		}
-		fmt.Printf("  %-10s %-7s %8d/%d bytes, %d files\n", bc, st, wb, cb, files)
+		fmt.Printf("  %-10s %-9s %-7s %8d/%d bytes, %d files\n", bc, pool, st, wb, cb, files)
 	}
 	return rows.Err()
 }

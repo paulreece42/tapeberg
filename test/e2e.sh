@@ -281,6 +281,13 @@ say "tapeberg status"
 TAPEBERG_CHANGER=robot "$BIN" status | tee "$WORK/status-out" >/dev/null
 grep -Eq '^buffer: [0-9.]+/[0-9.]+ GiB \([0-9]+% used, upload ceiling [0-9]+%\)' "$WORK/status-out" \
   || fail "status should report buffer usage with the upload ceiling (issue #66): $(cat "$WORK/status-out" | tail -3)"
+# Every tape-fill line names its pool (issue #116): pools decide which
+# worker may load a tape, and same-purpose barcodes exist in two pools.
+grep -E '^  [A-Z0-9]+ +(default|vtl) +' "$WORK/status-out" >/dev/null \
+  || fail "status tape fill should show each tape's pool (issue #116): $(grep -A3 'tape fill' "$WORK/status-out")"
+grep -E '^  [A-Z0-9]+ +vtl ' "$WORK/status-out" >/dev/null \
+  || fail "status tape fill should name the vtl pool for this rig's tapes (issue #116)"
+echo "status: tape fill lines carry the owning pool"
 
 say "rm: soft delete from the CLI"
 head -c 1048576 /dev/urandom > "$WORK/rm-test"
